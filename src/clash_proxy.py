@@ -760,9 +760,27 @@ class ClashProxySwitch:
         mode, tun = _read_configs(api)
         client = self.connect_client()
         state = client.read()
-        if state.system_proxy != state.windows_proxy or state.tun != tun:
+        mismatches = []
+        if state.system_proxy != state.windows_proxy:
+            mismatches.append(
+                "系统代理：Verge {} / Windows {}".format(
+                    "开启" if state.system_proxy else "关闭",
+                    "开启" if state.windows_proxy else "关闭",
+                )
+            )
+        if state.tun != tun:
+            mismatches.append(
+                "TUN：Verge {} / 内核 {}".format(
+                    "开启" if state.tun else "关闭",
+                    "开启" if tun else "关闭",
+                )
+            )
+        if mismatches:
             raise RuntimeError(
-                "Clash Verge 与 Windows 或 TUN 实际状态不一致，请先在 Clash Verge 中同步后重试。")
+                "代理状态不一致（{}），请先在 Clash Verge 中重新切换对应开关同步后重试。".format(
+                    "；".join(mismatches)
+                )
+            )
         client.validate()
         proxies = _object(api.request("GET", "/proxies"), "proxies")
         global_group = _object(proxies, "GLOBAL")

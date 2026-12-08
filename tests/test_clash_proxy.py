@@ -198,6 +198,74 @@ class ResponseTests(unittest.TestCase):
             self.assertFalse(ok)
             self.assertIn("未配置", reason)
 
+    def test_prepare_usa_reports_specific_state_mismatch(self):
+        cases = [
+            (
+                "system_proxy_verge_on_windows_off",
+                True,
+                False,
+                False,
+                False,
+                "系统代理：Verge 开启 / Windows 关闭",
+                ("TUN：",),
+            ),
+            (
+                "system_proxy_verge_off_windows_on",
+                False,
+                True,
+                True,
+                True,
+                "系统代理：Verge 关闭 / Windows 开启",
+                ("TUN：",),
+            ),
+            (
+                "tun_verge_on_core_off",
+                False,
+                False,
+                True,
+                False,
+                "TUN：Verge 开启 / 内核 关闭",
+                ("系统代理：",),
+            ),
+            (
+                "both_mismatched",
+                True,
+                False,
+                False,
+                True,
+                "系统代理：Verge 开启 / Windows 关闭；TUN：Verge 关闭 / 内核 开启",
+                (),
+            ),
+        ]
+        for label, sys_proxy, win_proxy, verge_tun, core_tun, expected, excluded in cases:
+            with self.subTest(label=label):
+                class FakeApi:
+                    def request(self, method, path):
+                        if path == "/configs":
+                            return {"mode": "rule", "tun": {"enable": core_tun}}
+                        return {}
+
+                class FakeClient:
+                    def read(self):
+                        return clash_proxy.VergeProxyState(
+                            system_proxy=sys_proxy,
+                            tun=verge_tun,
+                            windows_proxy=win_proxy,
+                            windows_pac=False,
+                        )
+
+                switcher = clash_proxy.ClashProxySwitch(
+                    connect=lambda: FakeApi(),
+                    connect_client=lambda: FakeClient(),
+                    target_node="StaticNode",
+                )
+                with self.assertRaises(RuntimeError) as ctx:
+                    switcher.prepare_usa()
+                message = str(ctx.exception)
+                self.assertIn(expected, message)
+                for absent in excluded:
+                    self.assertNotIn(absent, message)
+
 
 if __name__ == "__main__":
     unittest.main()

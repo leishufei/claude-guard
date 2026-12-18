@@ -21,6 +21,7 @@ htmlcov/
 # IDE & OS
 .vscode/
 .idea/
+.codegraph/
 *.log
 *.tmp
 Thumbs.db

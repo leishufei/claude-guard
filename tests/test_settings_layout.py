@@ -14,6 +14,29 @@ from PySide6.QtWidgets import QApplication, QLabel
 import claude_tool
 
 
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
+
+
 class SettingsLayoutTests(unittest.TestCase):
     """Exercise the form without touching system configuration or networking."""
 
@@ -123,6 +146,7 @@ class SettingsLayoutTests(unittest.TestCase):
             "targetNode": "Static proxy",
             "staticIpMode": "manual",
             "staticIp": "9.9.9.9",
+            "autoSwitchChinaOnClose": False,
         })
 
     def test_tab_order_skips_disabled_ip_controls_and_labels_have_buddies(self):
@@ -130,7 +154,7 @@ class SettingsLayoutTests(unittest.TestCase):
         card = self.card
         expected = (card.node_combo, card.refresh_nodes_btn, card.auto_mode_btn,
                     card.manual_mode_btn, card.ip_input, card.detect_ip_btn,
-                    card.save_btn)
+                    card.auto_china_checkbox, card.save_btn)
         card.activateWindow()
         card.node_combo.setFocus()
         self.app.processEvents()
@@ -141,6 +165,8 @@ class SettingsLayoutTests(unittest.TestCase):
         card.mode_combo.setCurrentIndex(0)
         card.manual_mode_btn.setFocus()
         QTest.keyClick(card.manual_mode_btn, Qt.Key_Tab)
+        self.assertEqual(self.app.focusWidget(), card.auto_china_checkbox)
+        QTest.keyClick(card.auto_china_checkbox, Qt.Key_Tab)
         self.assertEqual(self.app.focusWidget(), card.save_btn)
         buddies = {label.buddy() for label in card.findChildren(QLabel)}
         for field in (card.node_combo, card.mode_combo, card.ip_input):

@@ -15,6 +15,29 @@ import risk_check
 from region_core import CHINA_TZ, USA_TZ, RegionState
 
 
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
+
+
 class FakeRegionService:
     def __init__(self, timezone_id=USA_TZ):
         self.timezone_id = timezone_id
@@ -353,7 +376,13 @@ class SafeLaunchUiTests(unittest.TestCase):
         mock_save.assert_called_once()
         self.assertIn("保存", window.status_title.text())
 
-    def test_opening_settings_refreshes_nodes_asynchronously_without_overwriting_edits(self):
+    @patch(
+        "risk_check.load_settings",
+        return_value={"targetNode": "", "staticIpMode": "auto", "staticIp": ""},
+    )
+    def test_opening_settings_refreshes_nodes_asynchronously_without_overwriting_edits(
+        self, _mock_settings
+    ):
         window, controller = self._profile_switch_window(CHINA_TZ)
         proxy = controller.proxy
         with patch.object(proxy, "list_global_nodes", return_value=["NodeA", "NodeB"]) as list_nodes, \

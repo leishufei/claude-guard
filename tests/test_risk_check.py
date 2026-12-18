@@ -19,6 +19,29 @@ STATIC_IP = "8.8.8.8"
 DNS_IP = "9.9.9.9"
 
 
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
+
+
 def clean_risk():
     return {
         "trust_score": 87, "countryCode": "us", "country": "United States",
@@ -412,6 +435,7 @@ class RiskCheckTests(unittest.TestCase):
             self.assertEqual(settings["staticIp"], "")
             self.assertEqual(settings["targetNode"], "")
             self.assertEqual(settings["staticIpMode"], "auto")
+            self.assertFalse(settings["autoSwitchChinaOnClose"])
             self.assertTrue(Path(path).is_file())
 
     def test_win32_local_offset_matches_live_timezone(self):
@@ -427,18 +451,22 @@ class RiskCheckTests(unittest.TestCase):
                     "targetNode": "US Static",
                     "staticIpMode": "manual",
                     "staticIp": "8.8.8.8",
+                    "autoSwitchChinaOnClose": True,
                 },
                 path,
             )
             self.assertEqual(saved["targetNode"], "US Static")
             self.assertEqual(saved["staticIpMode"], "manual")
             self.assertEqual(saved["staticIp"], "8.8.8.8")
+            self.assertTrue(saved["autoSwitchChinaOnClose"])
             legacy = risk_check.save_settings({"staticIpMode": "quality_only"}, path)
             self.assertEqual(legacy["staticIpMode"], "auto")
+            self.assertTrue(legacy["autoSwitchChinaOnClose"])
             reloaded = risk_check.load_settings(path)
             self.assertEqual(reloaded["targetNode"], "US Static")
             self.assertEqual(reloaded["staticIpMode"], "auto")
             self.assertEqual(reloaded["staticIp"], "8.8.8.8")
+            self.assertTrue(reloaded["autoSwitchChinaOnClose"])
 
     def test_auto_mode_missing_actual_exit_is_unknown(self):
         with unittest.mock.patch("risk_check.resolve_node_ip", return_value=""):

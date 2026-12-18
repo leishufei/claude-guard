@@ -18,8 +18,8 @@ from PySide6.QtGui import (
 )
 from PySide6.QtSvg import QSvgRenderer
 from PySide6.QtWidgets import (
-    QApplication, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
-    QMainWindow, QMenu, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle,
+    QApplication, QCheckBox, QComboBox, QFrame, QGridLayout, QHBoxLayout, QLabel, QLineEdit,
+    QMainWindow, QMenu, QMessageBox, QProxyStyle, QPushButton, QScrollArea, QSizePolicy, QStyle,
     QStyleOptionComboBox, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 from zoneinfo import ZoneInfo
@@ -27,6 +27,7 @@ from zoneinfo import ZoneInfo
 import claude_desktop
 import risk_check
 import startup as startup_tasks
+import target_region
 import win32util
 from clash_proxy import ClashProxySwitch, read_proxy_server
 from edge_lifecycle import WindowsBrowserLifecycle
@@ -180,6 +181,8 @@ QLabel#StatusTitle {{ font-size: 13px; font-weight: 700; color: {PALETTE["ink"]}
 QWidget#StatusBanner[running="true"] QLabel#StatusTitle {{ color: {PALETTE["success_text"]}; }}
 QWidget#StatusBanner[error="true"] QLabel#StatusTitle {{ color: {PALETTE["danger_text"]}; }}
 QWidget#StatusBanner[china="true"] QLabel#StatusTitle {{ color: {PALETTE["accent_ink"]}; }}
+QWidget#StatusBanner[busy="true"] QLabel#StatusTitle {{ color: {PALETTE["accent_ink"]}; }}
+QWidget#StatusBanner[busy="true"] QLabel#StatusDetail {{ color: {PALETTE["accent_ink_soft"]}; }}
 QLabel#StatusDetail {{ font-size: 12px; color: {PALETTE["text_secondary"]}; }}
 QWidget#StatusBanner[running="true"] QLabel#StatusDetail {{ color: {PALETTE["success_subtext"]}; }}
 QWidget#StatusBanner[error="true"] QLabel#StatusDetail {{ color: {PALETTE["danger_subtext"]}; }}
@@ -232,7 +235,7 @@ QPushButton#MiniCollapseBtn {{ background: {PALETTE["surface_subtle"]}; color: {
 QPushButton#MiniCollapseBtn:hover {{ background: {PALETTE["surface_muted"]}; border-color: {PALETTE["border_strong"]}; color: {PALETTE["ink"]}; }}
 QPushButton#QuickFixBtn {{ background: {PALETTE["surface"]}; color: {PALETTE["danger_accent"]}; border: 1px solid {PALETTE["danger_border_soft"]}; border-radius: 6px; padding: 0 10px; min-height: 28px; max-height: 28px; font-size: 12px; font-weight: 600; }}
 QPushButton#QuickFixBtn:hover {{ background: {PALETTE["danger_bg"]}; border-color: {PALETTE["danger_border"]}; }}
-QPushButton#ModeHelpBtn {{ background: transparent; color: {PALETTE["text_muted"]}; border: 1px solid transparent; border-radius: 6px; padding: 0 8px; min-height: 30px; max-height: 30px; font-size: 12px; font-weight: 500; }}
+QPushButton#ModeHelpBtn {{ background: transparent; color: {PALETTE["text_muted"]}; border: 1px solid transparent; border-radius: 6px; padding: 0; min-height: 30px; max-height: 30px; font-size: 12px; font-weight: 500; }}
 QPushButton#ModeHelpBtn:hover {{ background: {PALETTE["surface_muted"]}; color: {PALETTE["ink"]}; }}
 QPushButton#ModeHelpBtn:checked {{ background: {PALETTE["accent_bg"]}; color: {PALETTE["accent_deep"]}; border-color: {PALETTE["accent_border"]}; font-weight: 600; }}
 QPushButton#CompactPrimaryBtn {{ min-height: 32px; font-size: 12px; padding: 0 12px; }}
@@ -246,7 +249,7 @@ QPushButton#PrimaryBtn:focus {{ border: 2px solid {PALETTE["focus_on_dark"]}; pa
 QPushButton#CompactPrimaryBtn:focus {{ border: 2px solid {PALETTE["focus_on_dark"]}; padding: 0 11px; }}
 QPushButton#CompactOutlineBtn:focus, QPushButton#CompactActiveBtn:focus {{ border: 2px solid {PALETTE["focus"]}; padding: 0 11px; }}
 QPushButton#EndpointPill:focus, QPushButton#GhostBtn:focus, QPushButton#SoftBtn:focus, QPushButton#QuickFixBtn:focus {{ border: 2px solid {PALETTE["focus"]}; padding: 0 9px; }}
-QPushButton#ModeHelpBtn:focus {{ border: 2px solid {PALETTE["focus"]}; padding: 0 7px; }}
+QPushButton#ModeHelpBtn:focus {{ border: 2px solid {PALETTE["focus"]}; padding: 0; }}
 QPushButton#Segment:focus {{ border: 2px solid {PALETTE["focus"]}; padding: 0 8px; }}
 QPushButton:focus, QPushButton#SecondaryBtn:focus, QPushButton#BlueSecondaryBtn:focus, QPushButton#DangerBtn:focus, QPushButton#DangerIdleBtn:focus, QPushButton#MiniCollapseBtn:focus, QPushButton#PillPass:focus, QPushButton#PillRisk:focus, QPushButton#PillNeutral:focus {{ border: 2px solid {PALETTE["focus"]}; }}
 QLineEdit, QComboBox {{ background: {PALETTE["surface"]}; border: 1px solid {PALETTE["border_strong"]}; border-radius: 8px; padding: 0 10px; font-size: 12px; min-height: 36px; max-height: 36px; color: {PALETTE["ink"]}; }}
@@ -482,9 +485,83 @@ class GuardStyle(QProxyStyle):
 
     def drawPrimitive(self, element, option, painter, widget=None):
         if (element == QStyle.PE_FrameFocusRect
-                and isinstance(widget, (QPushButton, QComboBox))):
+                and isinstance(widget, (QPushButton, QComboBox, QCheckBox))):
             return
         super().drawPrimitive(element, option, painter, widget)
+
+
+class ToggleCheckBox(QCheckBox):
+    """Crisp custom-painted checkbox aligned with the Claude Guard palette."""
+
+    _BOX_SIZE = 16
+    _SPACING = 8
+
+    def __init__(self, text="", parent=None):
+        super().__init__(text, parent)
+        self.setCursor(Qt.PointingHandCursor)
+
+    def sizeHint(self):
+        metrics = self.fontMetrics()
+        text_width = metrics.horizontalAdvance(self.text()) if self.text() else 0
+        width = self._BOX_SIZE + (self._SPACING + text_width if text_width else 0) + 4
+        height = max(self._BOX_SIZE + 6, metrics.height() + 6, 24)
+        return QSize(width, height)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        enabled = self.isEnabled()
+        checked = self.isChecked()
+        hovered = self.underMouse() and enabled
+
+        box_y = (self.height() - self._BOX_SIZE) / 2.0
+        box_rect = QRectF(1.5, box_y, self._BOX_SIZE, self._BOX_SIZE)
+
+        if self.hasFocus():
+            focus_rect = box_rect.adjusted(-1.5, -1.5, 1.5, 1.5)
+            painter.setPen(QPen(QColor(PALETTE["focus"]), 1.5))
+            painter.setBrush(Qt.NoBrush)
+            painter.drawRoundedRect(focus_rect, 5.5, 5.5)
+
+        if not enabled:
+            bg = PALETTE["surface_muted"]
+            border = PALETTE["border"]
+        elif checked:
+            bg = PALETTE["accent_deep"] if hovered else PALETTE["accent"]
+            border = bg
+        else:
+            bg = PALETTE["surface"]
+            border = PALETTE["accent_border"] if hovered else PALETTE["border_strong"]
+
+        painter.setBrush(QBrush(QColor(bg)))
+        painter.setPen(QPen(QColor(border), 1.2))
+        painter.drawRoundedRect(box_rect, 4.0, 4.0)
+
+        if checked:
+            check_color = PALETTE["surface"] if enabled else PALETTE["text_disabled"]
+            pen = QPen(QColor(check_color), 1.9)
+            pen.setCapStyle(Qt.RoundCap)
+            pen.setJoinStyle(Qt.RoundJoin)
+            painter.setPen(pen)
+            x, y, s = box_rect.x(), box_rect.y(), box_rect.width()
+            painter.drawLine(QPointF(x + s * 0.24, y + s * 0.52),
+                             QPointF(x + s * 0.43, y + s * 0.71))
+            painter.drawLine(QPointF(x + s * 0.43, y + s * 0.71),
+                             QPointF(x + s * 0.77, y + s * 0.31))
+
+        if self.text():
+            font = QFont(self.font())
+            font.setWeight(QFont.Medium)
+            painter.setFont(font)
+            text_color = PALETTE["ink"] if enabled else PALETTE["text_disabled"]
+            painter.setPen(QColor(text_color))
+            text_rect = QRectF(
+                box_rect.right() + self._SPACING, 0,
+                max(0.0, self.width() - box_rect.right() - self._SPACING),
+                self.height(),
+            )
+            painter.drawText(text_rect, Qt.AlignVCenter | Qt.AlignLeft, self.text())
+        painter.end()
 
 
 class SelectComboBox(QComboBox):
@@ -503,6 +580,17 @@ class SelectComboBox(QComboBox):
         """Store placeholder text drawn when no item is selected."""
         self._placeholder = text or ""
         self.update()
+
+    def showPopup(self):
+        """Widen the drop-down so long node names are readable in full."""
+        view = self.view()
+        metrics = view.fontMetrics()
+        widest = max((metrics.horizontalAdvance(self.itemText(index))
+                      for index in range(self.count())), default=0)
+        screen = self.screen()
+        cap = screen.availableGeometry().width() - 48 if screen else 900
+        view.setMinimumWidth(min(cap, max(self.width(), widest + 48)))
+        super().showPopup()
 
     def paintEvent(self, event):
         super().paintEvent(event)
@@ -533,6 +621,49 @@ class SelectComboBox(QComboBox):
         painter.end()
 
 
+class BusySpinner(QWidget):
+    """Small rotating arc shown while a long-running task is in progress."""
+
+    def __init__(self, color=None, size=16, parent=None):
+        super().__init__(parent)
+        self._color = QColor(color or PALETTE["accent"])
+        self._angle = 0
+        self.setFixedSize(size, size)
+        self._timer = QTimer(self)
+        self._timer.setInterval(60)
+        self._timer.timeout.connect(self._advance)
+
+    def _advance(self):
+        self._angle = (self._angle + 30) % 360
+        self.update()
+
+    def is_spinning(self):
+        return self._timer.isActive()
+
+    def showEvent(self, event):
+        self._timer.start()
+        super().showEvent(event)
+
+    def hideEvent(self, event):
+        self._timer.stop()
+        super().hideEvent(event)
+
+    def paintEvent(self, event):
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.Antialiasing)
+        rect = QRectF(self.rect()).adjusted(2, 2, -2, -2)
+        track = QColor(self._color)
+        track.setAlpha(50)
+        pen = QPen(track, 2.0)
+        painter.setPen(pen)
+        painter.drawEllipse(rect)
+        pen = QPen(self._color, 2.0)
+        pen.setCapStyle(Qt.RoundCap)
+        painter.setPen(pen)
+        painter.drawArc(rect, int((90 - self._angle) * 16), int(-100 * 16))
+        painter.end()
+
+
 class StatusBannerFrame(QFrame):
     """Rounded semantic status callout with crisp 1px border and tinted fill."""
 
@@ -540,13 +671,15 @@ class StatusBannerFrame(QFrame):
         "error": (PALETTE["danger_bg"], PALETTE["danger_border"]),
         "running": (PALETTE["success_bg"], PALETTE["success_border"]),
         "china": (PALETTE["accent_bg"], PALETTE["accent_border"]),
+        "busy": (PALETTE["accent_bg"], PALETTE["accent_border_soft"]),
         "neutral": (PALETTE["surface_subtle"], PALETTE["border_strong"]),
     }
 
     def paintEvent(self, event):
         mode = ("error" if self.property("error") == "true" else
                 "running" if self.property("running") == "true" else
-                "china" if self.property("china") == "true" else "neutral")
+                "china" if self.property("china") == "true" else
+                "busy" if self.property("busy") == "true" else "neutral")
         bg, border = self._PALETTES[mode]
         rect = QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5)
         path = QPainterPath()
@@ -610,7 +743,8 @@ class ProfileCard(QFrame):
             f"background: {PALETTE['border_strong']}; border-radius: 4px;")
         top.addWidget(self.dot, 0, Qt.AlignVCenter)
         top.addSpacing(2)
-        top.addWidget(_label(f"{title} · {place}", "ProfileTitle"), 1)
+        self.title_label = _label(f"{title} · {place}", "ProfileTitle")
+        top.addWidget(self.title_label, 1)
         self.drift_badge = QLabel("代理偏离")
         self.drift_badge.setObjectName("PillRisk")
         self.drift_badge.setVisible(False)
@@ -705,6 +839,16 @@ class ProfileCard(QFrame):
             event.accept()
             return
         super().keyPressEvent(event)
+
+    def set_region(self, title, place, language_text, proxy_text, tooltip=""):
+        """Retitle the card for the region overseas mode will use."""
+        self._title = title
+        self.title_label.setText(f"{title} · {place}")
+        if self.lang_label is not None:
+            self.lang_label.setText(language_text)
+        self.meta.setText(proxy_text)
+        self.setToolTip(tooltip)
+        self._sync_dot_and_badges()
 
     def set_time(self, clock_text, offset_text, daylight):
         self.clock.setText(clock_text)
@@ -867,7 +1011,7 @@ class SettingsCard(QFrame):
         self.ip_input.setMinimumWidth(165)
         self.ip_input.setMaximumWidth(230)
         self.ip_input.setAccessibleName("静态 IP")
-        self.ip_input.setPlaceholderText("例如 93.184.216.34")
+        self.ip_input.setPlaceholderText("如 203.0.113.8")
         ip_overlay = QHBoxLayout(self.ip_input)
         ip_overlay.setContentsMargins(0, 0, 8, 0)
         ip_overlay.setSpacing(0)
@@ -910,9 +1054,12 @@ class SettingsCard(QFrame):
             button.clicked.connect(
                 lambda _checked=False, value=index: self._select_mode(value))
             segment_layout.addWidget(button)
-        self.mode_help = QPushButton("模式说明")
+        self.mode_help = QPushButton()
         self.mode_help.setObjectName("ModeHelpBtn")
-        self.mode_help.setIcon(_icon("help_circle", PALETTE["icon_muted"], 14))
+        self.mode_help.setIcon(_icon("help_circle", PALETTE["icon_muted"], 16))
+        self.mode_help.setIconSize(QSize(16, 16))
+        self.mode_help.setFixedWidth(30)
+        self.mode_help.setAccessibleName("模式说明")
         self.mode_help.setCheckable(True)
         self.mode_help.setFocusPolicy(Qt.NoFocus)
         self.mode_help.setCursor(Qt.PointingHandCursor)
@@ -941,7 +1088,7 @@ class SettingsCard(QFrame):
         fields.addWidget(self.refresh_nodes_btn, 0, 2)
         fields.addWidget(mode_label, 0, 3)
         fields.addWidget(self.mode_segments, 0, 4)
-        fields.addWidget(self.mode_help, 0, 5)
+        fields.addWidget(self.mode_help, 0, 5, Qt.AlignRight)
 
         self.mode_guide_panel = QFrame()
         self.mode_guide_panel.setObjectName("ModeGuidePanel")
@@ -976,12 +1123,32 @@ class SettingsCard(QFrame):
         fields.addLayout(ip_row, 3, 1, 1, 4)
         fields.addWidget(self.save_btn, 3, 5, Qt.AlignRight)
 
+        auto_divider = QFrame()
+        auto_divider.setFixedHeight(1)
+        auto_divider.setStyleSheet(f"background: {PALETTE['divider']};")
+        fields.addWidget(auto_divider, 4, 0, 1, 6)
+
+        self.auto_china_checkbox = ToggleCheckBox("关闭 Claude 后自动切回中国模式")
+        self.auto_china_checkbox.setAccessibleName("关闭 Claude 后自动切回中国模式")
+        self.auto_china_checkbox.setToolTip(
+            "勾选后，点击“安全关闭 Claude”或手动退出 Claude Desktop 时，"
+            "将自动恢复北京时间、简体中文与 Clash 规则模式。")
+        auto_hint = _label("恢复北京时间 · 简体中文 · 规则代理", "GuideBody")
+        auto_hint.setWordWrap(False)
+        auto_row = QHBoxLayout()
+        auto_row.setContentsMargins(0, 0, 0, 0)
+        auto_row.setSpacing(8)
+        auto_row.addWidget(self.auto_china_checkbox)
+        auto_row.addStretch(1)
+        auto_row.addWidget(auto_hint)
+        fields.addLayout(auto_row, 5, 0, 1, 6)
+
         body_layout.addLayout(fields)
         layout.addWidget(body)
-        self.setMinimumHeight(164)
+        self.setMinimumHeight(196)
         controls = (self.close_btn, self.node_combo, self.refresh_nodes_btn,
                     self.auto_mode_btn, self.manual_mode_btn, self.ip_input,
-                    self.detect_ip_btn, self.save_btn)
+                    self.detect_ip_btn, self.auto_china_checkbox, self.save_btn)
         for previous, following in zip(controls, controls[1:]):
             QWidget.setTabOrder(previous, following)
 
@@ -989,13 +1156,14 @@ class SettingsCard(QFrame):
         self.ip_input.textChanged.connect(lambda _text: self._sync_dirty_state())
         self.node_combo.currentIndexChanged.connect(self._on_mode_changed)
         self.mode_combo.currentIndexChanged.connect(self._on_mode_changed)
+        self.auto_china_checkbox.toggled.connect(lambda _checked: self._sync_dirty_state())
         self.save_btn.clicked.connect(self._emit_save)
         self._on_mode_changed()
 
     def _toggle_mode_guide(self, checked):
         self.mode_guide_panel.setVisible(bool(checked))
         icon_color = PALETTE["accent_deep"] if checked else PALETTE["icon_muted"]
-        self.mode_help.setIcon(_icon("help_circle", icon_color, 14))
+        self.mode_help.setIcon(_icon("help_circle", icon_color, 16))
         self.guide_toggled.emit()
 
     def setVisible(self, visible):
@@ -1012,9 +1180,17 @@ class SettingsCard(QFrame):
         ip_value = (
             self._manual_ip if mode == "auto"
             else self.ip_input.text().strip())
-        return (self.node_combo.currentText().strip(), mode, ip_value)
+        return (
+            self.node_combo.currentText().strip(),
+            mode,
+            ip_value,
+            self.auto_china_checkbox.isChecked(),
+        )
 
     def _sync_dirty_state(self):
+        node_text = self.node_combo.currentText().strip()
+        self.node_combo.setToolTip(
+            f"目标节点：{node_text}" if node_text else "请刷新并选择 Clash 目标节点")
         dirty = self._saved_state is not None and self._current_state() != self._saved_state
         self.unsaved_badge.setVisible(dirty)
         target_name = "CompactPrimaryBtn" if dirty else "CompactOutlineBtn"
@@ -1029,8 +1205,9 @@ class SettingsCard(QFrame):
         if mode not in ("auto", "manual"):
             mode = "auto"
         ip_value = str(settings.get("staticIp") or "").strip()
+        auto_china = bool(settings.get("autoSwitchChinaOnClose", False))
         self._saved_manual_ip = ip_value
-        self._saved_state = (node, mode, ip_value)
+        self._saved_state = (node, mode, ip_value, auto_china)
         self._sync_dirty_state()
 
     def load_values(self, settings, nodes=None):
@@ -1055,10 +1232,15 @@ class SettingsCard(QFrame):
         self.mode_combo.blockSignals(True)
         self.mode_combo.setCurrentIndex(idx if idx >= 0 else 0)
         self.mode_combo.blockSignals(False)
+        auto_china = bool(settings.get("autoSwitchChinaOnClose", False))
+        self.auto_china_checkbox.blockSignals(True)
+        self.auto_china_checkbox.setChecked(auto_china)
+        self.auto_china_checkbox.blockSignals(False)
         self._saved_state = (
             self.node_combo.currentText().strip(),
             mode,
             self._saved_manual_ip,
+            auto_china,
         )
         self._on_mode_changed()
 
@@ -1086,7 +1268,7 @@ class SettingsCard(QFrame):
         tip = self._MODE_TIPS.get(mode, self._MODE_TIPS["auto"])
         self.mode_combo.setToolTip(tip)
         self.mode_tip.setToolTip(tip)
-        self.mode_help.setToolTip(tip)
+        self.mode_help.setToolTip("模式说明：点击展开两种 IP 模式的区别\n\n" + tip)
         self.auto_mode_btn.setChecked(mode == "auto")
         self.manual_mode_btn.setChecked(mode == "manual")
         visible_tip = (
@@ -1099,7 +1281,7 @@ class SettingsCard(QFrame):
             self.ip_input.setEnabled(True)
             self.detect_ip_btn.setEnabled(True)
             self.ip_input.setText(self._manual_ip)
-            self.ip_input.setPlaceholderText("例如 93.184.216.34")
+            self.ip_input.setPlaceholderText("如 203.0.113.8")
             self.ip_input.setToolTip("请输入期望锁定的固定公网 IPv4 地址")
             self._ip_lock_icon.setVisible(False)
             self._ip_mode_label.setText("固定")
@@ -1125,6 +1307,7 @@ class SettingsCard(QFrame):
             "targetNode": self.node_combo.currentText().strip(),
             "staticIpMode": mode,
             "staticIp": ip_value,
+            "autoSwitchChinaOnClose": self.auto_china_checkbox.isChecked(),
         })
 
 
@@ -1226,6 +1409,7 @@ class ClaudeControlCard(QFrame):
         self.status_panel.setProperty("error", "false")
         self.status_panel.setProperty("running", "false")
         self.status_panel.setProperty("china", "false")
+        self.status_panel.setProperty("busy", "false")
         status_grid = QGridLayout(self.status_panel)
         status_grid.setContentsMargins(14, 10, 14, 10)
         status_grid.setHorizontalSpacing(10)
@@ -1233,6 +1417,9 @@ class ClaudeControlCard(QFrame):
         status_grid.setColumnStretch(1, 1)
         self.status_icon = _icon_label("shield_check", PALETTE["icon_muted"], 16)
         status_grid.addWidget(self.status_icon, 0, 0, Qt.AlignVCenter)
+        self.status_spinner = BusySpinner(PALETTE["accent"], 16)
+        self.status_spinner.setVisible(False)
+        status_grid.addWidget(self.status_spinner, 0, 0, Qt.AlignVCenter)
         self.status_title = _label("", "StatusTitle")
         self.status_detail = _label("", "StatusDetail")
         status_grid.addWidget(self.status_title, 0, 1)
@@ -1404,62 +1591,66 @@ class ClaudeControlCard(QFrame):
             zero_fw = "直连出站已阻断" if blocked else "规则未确认"
             self.proc_meta_label.setText(
                 f"残留进程: 0 · {zero_fw}{svc_suffix}")
-        _clear_layout(self.proc_rows)
-        if not processes:
-            empty_row = QWidget()
-            empty_layout = QHBoxLayout(empty_row)
-            empty_layout.setContentsMargins(0, 6, 0, 2)
-            empty_layout.setSpacing(8)
-            empty_layout.addWidget(_label("未检测到运行中的 Claude 进程", "Muted"), 1)
-            zero_tag = _label("已终止 · 无残留", "ProcZeroTag")
-            zero_tag.setWordWrap(False)
-            empty_layout.addWidget(zero_tag, 0, Qt.AlignVCenter)
-            empty_row.show()
-            self.proc_rows.addWidget(empty_row)
-            return
-        if wfp_isolated:
-            rule_text = (
-                f"WFP 网关隔离 → {active_ip}" if active_ip
-                else "WFP 严格出站白名单")
-        elif blocked:
-            rule_text = "防火墙出站已阻断"
-        else:
-            rule_text = "出站规则未确认"
-        protected = wfp_isolated or blocked
-        for index, proc in enumerate(processes):
-            if index:
-                row_div = QFrame()
-                row_div.setFixedHeight(1)
-                row_div.setStyleSheet(f"background: {PALETTE['border']};")
-                row_div.show()
-                self.proc_rows.addWidget(row_div)
-            row = QWidget()
-            row_layout = QHBoxLayout(row)
-            row_layout.setContentsMargins(0, 6, 0, 6)
-            row_layout.setSpacing(8)
-            name_lbl = _label(proc["name"], "ProcName")
-            name_lbl.setWordWrap(False)
-            role_lbl = _label(proc["role"], "ProcRole")
-            role_lbl.setWordWrap(False)
-            row_layout.addWidget(name_lbl)
-            row_layout.addWidget(role_lbl)
-            mem_mb = proc.get("memory_mb") or 0.0
-            if mem_mb > 0:
-                mem_lbl = _label(f"{mem_mb:.0f} MB", "ProcRole")
-                mem_lbl.setWordWrap(False)
-                row_layout.addWidget(mem_lbl)
-            rule_lbl = _label(rule_text, "ProcRow")
-            rule_lbl.setWordWrap(False)
-            pid_text = (
-                f"PID {proc['pid']} · 受控" if protected
-                else f"PID {proc['pid']}")
-            pid_tag = _label(pid_text, "ProcPidTag")
-            pid_tag.setWordWrap(False)
-            row_layout.addStretch(1)
-            row_layout.addWidget(rule_lbl)
-            row_layout.addWidget(pid_tag)
-            row.show()
-            self.proc_rows.addWidget(row)
+        self.process_panel.setUpdatesEnabled(False)
+        try:
+            _clear_layout(self.proc_rows)
+            if not processes:
+                empty_row = QWidget(self.process_panel)
+                empty_layout = QHBoxLayout(empty_row)
+                empty_layout.setContentsMargins(0, 6, 0, 2)
+                empty_layout.setSpacing(8)
+                empty_layout.addWidget(_label("未检测到运行中的 Claude 进程", "Muted"), 1)
+                zero_tag = _label("已终止 · 无残留", "ProcZeroTag")
+                zero_tag.setWordWrap(False)
+                empty_layout.addWidget(zero_tag, 0, Qt.AlignVCenter)
+                self.proc_rows.addWidget(empty_row)
+                empty_row.show()
+                return
+            if wfp_isolated:
+                rule_text = (
+                    f"WFP 网关隔离 → {active_ip}" if active_ip
+                    else "WFP 严格出站白名单")
+            elif blocked:
+                rule_text = "防火墙出站已阻断"
+            else:
+                rule_text = "出站规则未确认"
+            protected = wfp_isolated or blocked
+            for index, proc in enumerate(processes):
+                if index:
+                    row_div = QFrame(self.process_panel)
+                    row_div.setFixedHeight(1)
+                    row_div.setStyleSheet(f"background: {PALETTE['border']};")
+                    self.proc_rows.addWidget(row_div)
+                    row_div.show()
+                row = QWidget(self.process_panel)
+                row_layout = QHBoxLayout(row)
+                row_layout.setContentsMargins(0, 6, 0, 6)
+                row_layout.setSpacing(8)
+                name_lbl = _label(proc["name"], "ProcName")
+                name_lbl.setWordWrap(False)
+                role_lbl = _label(proc["role"], "ProcRole")
+                role_lbl.setWordWrap(False)
+                row_layout.addWidget(name_lbl)
+                row_layout.addWidget(role_lbl)
+                mem_mb = proc.get("memory_mb") or 0.0
+                if mem_mb > 0:
+                    mem_lbl = _label(f"{mem_mb:.0f} MB", "ProcRole")
+                    mem_lbl.setWordWrap(False)
+                    row_layout.addWidget(mem_lbl)
+                rule_lbl = _label(rule_text, "ProcRow")
+                rule_lbl.setWordWrap(False)
+                pid_text = (
+                    f"PID {proc['pid']} · 受控" if protected
+                    else f"PID {proc['pid']}")
+                pid_tag = _label(pid_text, "ProcPidTag")
+                pid_tag.setWordWrap(False)
+                row_layout.addStretch(1)
+                row_layout.addWidget(rule_lbl)
+                row_layout.addWidget(pid_tag)
+                self.proc_rows.addWidget(row)
+                row.show()
+        finally:
+            self.process_panel.setUpdatesEnabled(True)
 
 
 class RiskCard(QFrame):
@@ -1551,10 +1742,11 @@ class RiskCard(QFrame):
         _clear_layout(self.rows)
         empty = _label(
             "尚未执行检测，点击「重新检测」或「安全启动 Claude」获取完整报告。",
-            "Muted")
+            "Muted",
+            self.rows_box)
         empty.setContentsMargins(14, 8, 14, 8)
-        empty.show()
         self.rows.addWidget(empty)
+        empty.show()
 
     def set_checking(self):
         self._set_pending("检测中…", "正在执行安全检测，请等待本次结果。", True)
@@ -1574,10 +1766,10 @@ class RiskCard(QFrame):
         else:
             self.checked_label.setText("本次检测：" + badge)
             _clear_layout(self.rows)
-            note = _label(detail, "Muted")
+            note = _label(detail, "Muted", self.rows_box)
             note.setContentsMargins(14, 8, 14, 8)
-            note.show()
             self.rows.addWidget(note)
+            note.show()
         self.toggled.emit(self._expanded)
 
     def reset(self):
@@ -1623,46 +1815,50 @@ class RiskCard(QFrame):
         ordered_items = sorted(
             self._items,
             key=lambda entry: severity_order.get(entry.get("status"), 1))
-        for index, entry in enumerate(ordered_items):
-            if index:
-                separator = QFrame()
-                separator.setFixedHeight(1)
-                separator.setStyleSheet(f"background: {PALETTE['divider']};")
-                separator.show()
-                self.rows.addWidget(separator)
-            status = entry.get("status")
-            if status == "pass":
-                row_name = "AuditRowPass"
-                icon_name, icon_color = "check_circle", PALETTE["success_dot"]
-                badge_name, badge_text = "AuditBadgePass", "通过"
-            elif status == "risk":
-                row_name = "AuditRowRisk"
-                icon_name, icon_color = "alert_triangle", PALETTE["danger_dot"]
-                badge_name, badge_text = "AuditBadgeRisk", "风险"
-            else:
-                row_name = "AuditRowUnknown"
-                icon_name, icon_color = "circle_dashed", PALETTE["warning_dot"]
-                badge_name, badge_text = "AuditBadgeUnknown", "待确认"
+        self.rows_box.setUpdatesEnabled(False)
+        try:
+            for index, entry in enumerate(ordered_items):
+                if index:
+                    separator = QFrame(self.rows_box)
+                    separator.setFixedHeight(1)
+                    separator.setStyleSheet(f"background: {PALETTE['divider']};")
+                    self.rows.addWidget(separator)
+                    separator.show()
+                status = entry.get("status")
+                if status == "pass":
+                    row_name = "AuditRowPass"
+                    icon_name, icon_color = "check_circle", PALETTE["success_dot"]
+                    badge_name, badge_text = "AuditBadgePass", "通过"
+                elif status == "risk":
+                    row_name = "AuditRowRisk"
+                    icon_name, icon_color = "alert_triangle", PALETTE["danger_dot"]
+                    badge_name, badge_text = "AuditBadgeRisk", "风险"
+                else:
+                    row_name = "AuditRowUnknown"
+                    icon_name, icon_color = "circle_dashed", PALETTE["warning_dot"]
+                    badge_name, badge_text = "AuditBadgeUnknown", "待确认"
 
-            row = QWidget()
-            row.setObjectName(row_name)
-            row_layout = QGridLayout(row)
-            row_layout.setContentsMargins(14, 7, 14, 7)
-            row_layout.setHorizontalSpacing(10)
-            row_layout.setVerticalSpacing(2)
-            row_layout.setColumnStretch(1, 1)
+                row = QWidget(self.rows_box)
+                row.setObjectName(row_name)
+                row_layout = QGridLayout(row)
+                row_layout.setContentsMargins(14, 7, 14, 7)
+                row_layout.setHorizontalSpacing(10)
+                row_layout.setVerticalSpacing(2)
+                row_layout.setColumnStretch(1, 1)
 
-            row_layout.addWidget(_icon_label(icon_name, icon_color, 16), 0, 0, Qt.AlignTop)
-            row_layout.addWidget(_label(entry["name"], "RiskName"), 0, 1)
-            row_layout.addWidget(_label(entry["detail"], "AuditDetail"), 1, 1)
+                row_layout.addWidget(_icon_label(icon_name, icon_color, 16), 0, 0, Qt.AlignTop)
+                row_layout.addWidget(_label(entry["name"], "RiskName"), 0, 1)
+                row_layout.addWidget(_label(entry["detail"], "AuditDetail"), 1, 1)
 
-            tag = QLabel(badge_text)
-            tag.setObjectName(badge_name)
-            tag.setAlignment(Qt.AlignCenter)
-            tag.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
-            row_layout.addWidget(tag, 0, 2, 2, 1, Qt.AlignVCenter)
-            row.show()
-            self.rows.addWidget(row)
+                tag = QLabel(badge_text)
+                tag.setObjectName(badge_name)
+                tag.setAlignment(Qt.AlignCenter)
+                tag.setSizePolicy(QSizePolicy.Fixed, QSizePolicy.Fixed)
+                row_layout.addWidget(tag, 0, 2, 2, 1, Qt.AlignVCenter)
+                self.rows.addWidget(row)
+                row.show()
+        finally:
+            self.rows_box.setUpdatesEnabled(True)
 
         if auto_expand_on_risk and passed < total:
             self.set_expanded(True)
@@ -1863,6 +2059,23 @@ class MainWindow(QMainWindow):
             self.settings_button.setIcon(
                 _icon("sliders", PALETTE["icon_muted"], 14))
         self.endpoint_pill.setVisible(not visible)
+        self._refresh_endpoint_text()
+
+    def confirm(self, title, text, confirm_text):
+        """Ask before a disruptive action; the safe choice is the default."""
+        box = QMessageBox(self if self.isVisible() else None)
+        box.setWindowTitle(title)
+        box.setIcon(QMessageBox.Warning)
+        box.setText(text)
+        box.setWindowIcon(self.windowIcon())
+        if not self.isVisible():
+            box.setWindowFlag(Qt.WindowStaysOnTopHint, True)
+        accept = box.addButton(confirm_text, QMessageBox.AcceptRole)
+        cancel = box.addButton("取消", QMessageBox.RejectRole)
+        box.setDefaultButton(cancel)
+        box.setEscapeButton(cancel)
+        box.exec()
+        return box.clickedButton() is accept
 
     def set_apply_enabled(self, enabled):
         self.claude_card.set_actions_enabled(enabled)
@@ -1871,7 +2084,25 @@ class MainWindow(QMainWindow):
         self.china_card.setEnabled(enabled)
         self.usa_card.setEnabled(enabled)
 
+    def set_target_region(self, region, note=""):
+        """Show the overseas region (from the node / last switch) on the UI."""
+        self._target_region = region
+        source = target_region.SOURCE_LABELS.get(region.source, "")
+        tooltip = "{}\n时区：{}（{}）\n网页语言：{}".format(
+            region.describe(), region.timezone_id, region.iana_timezone,
+            region.languages)
+        if note or source:
+            tooltip += "\n" + (note or source)
+        self.usa_card.set_region(
+            region.country, region.place, region.languages.split(",")[0],
+            "全局 TUN 代理", tooltip)
+        self.set_apply_label(getattr(self, "_apply_target_mode", "usa"))
+
+    def target_region(self):
+        return getattr(self, "_target_region", target_region.DEFAULT_REGION)
+
     def set_apply_label(self, target_mode):
+        self._apply_target_mode = target_mode
         if target_mode == "china":
             self.apply_button.setText("切回中国模式")
             _repolish(self.apply_button, "SecondaryBtn")
@@ -1879,11 +2110,13 @@ class MainWindow(QMainWindow):
             self.apply_button.setToolTip(
                 "安全关闭 Claude，恢复北京时间、简体中文及 Clash 规则模式")
         else:
-            self.apply_button.setText("切换美区模式")
+            region = self.target_region()
+            self.apply_button.setText(f"切换{region.country}模式")
             _repolish(self.apply_button, "BlueSecondaryBtn")
             self.apply_button.setIcon(_icon("switch", PALETTE["accent_deep"], 14))
             self.apply_button.setToolTip(
-                "切换到洛杉矶时区、en-US 与 Clash 全局目标节点，并执行检测")
+                f"切到 Clash 全局目标节点，按出口实测地区设置时区与网页语言"
+                f"（预计：{region.place}时间 · {region.languages.split(',')[0]}），并执行检测")
 
     def set_apply_tooltip(self, text):
         self.apply_button.setToolTip(text)
@@ -1917,6 +2150,7 @@ class MainWindow(QMainWindow):
             self.firewall_badge.setText("出站规则未确认")
             self.outbound_pill.setToolTip("尚未确认 Windows 防火墙出站阻止规则")
             self.footer_dot.set_colors(PALETTE["warning_dot"], PALETTE["warning_dot"])
+        self._refresh_endpoint_text()
 
     def set_endpoint(self, settings, active_ip=""):
         node = str(settings.get("targetNode") or "未指定节点")
@@ -1924,17 +2158,54 @@ class MainWindow(QMainWindow):
         configured = str(settings.get("staticIp") or "").strip() if mode == "manual" else ""
         ip_display = str(active_ip or configured or "").strip()
         ip_text = ip_display or "待识别"
-        self.endpoint_label.setText(
-            f"目标节点：{node}  ·  IP 模式：" +
-            ("自动识别" if mode == "auto" else f"手动指定 · {ip_text}"))
-        elided_node = QFontMetrics(self.endpoint_pill.font()).elidedText(
-            node, Qt.ElideRight, 72)
-        suffix = ip_display if ip_display else "自动识别"
-        self.endpoint_pill.setText(f"{elided_node} · {suffix}")
-        self.footer_endpoint.setText(
-            f"锁定出口: {ip_display}" if ip_display else f"节点: {elided_node}")
+        mode_text = "自动识别" if mode == "auto" else f"手动指定 · {ip_text}"
+        self.endpoint_label.setText(f"目标节点：{node}  ·  IP 模式：{mode_text}")
+        self._endpoint_node = node
+        self._endpoint_suffix = ip_display if ip_display else "自动识别"
+        self._footer_ip = ip_display
+        tooltip = (f"目标节点：{node}\nIP 模式：{mode_text}"
+                   + (f"\n锁定出口：{ip_display}" if ip_display else ""))
+        self.endpoint_pill.setToolTip(tooltip + "\n点击修改节点与 IP 设置")
+        self.footer_endpoint.setToolTip(tooltip)
+        self._refresh_endpoint_text()
         self.footer_mode.setText(
             "IP 模式: 自动识别" if mode == "auto" else "IP 模式: 手动固定")
+
+    def _endpoint_pill_budget(self):
+        """Width left for the node pill once the other top-bar items are laid out."""
+        layout = self.top_frame.layout()
+        margins = layout.contentsMargins()
+        bar_width = self.top_frame.width() if self.isVisible() else max(
+            self.width(), self.minimumWidth())
+        used = margins.left() + margins.right()
+        for index in range(layout.count()):
+            widget = layout.itemAt(index).widget()
+            if widget is None or widget is self.endpoint_pill or widget.isHidden():
+                continue
+            used += widget.sizeHint().width() + layout.spacing()
+        return bar_width - used - layout.spacing()
+
+    def _refresh_endpoint_text(self):
+        node = getattr(self, "_endpoint_node", "未指定节点")
+        suffix = getattr(self, "_endpoint_suffix", "自动识别")
+        self.endpoint_pill.ensurePolished()
+        metrics = QFontMetrics(self.endpoint_pill.font())
+        chrome = metrics.horizontalAdvance(f" · {suffix}") + 26
+        node_budget = max(72, self._endpoint_pill_budget() - chrome)
+        self.endpoint_pill.setText(
+            f"{metrics.elidedText(node, Qt.ElideRight, node_budget)} · {suffix}")
+        self.footer_endpoint.ensurePolished()
+        footer_metrics = QFontMetrics(self.footer_endpoint.font())
+        footer_budget = max(120, int(self.width() * 0.42))
+        ip_display = getattr(self, "_footer_ip", "")
+        self.footer_endpoint.setText(
+            f"锁定出口: {ip_display}" if ip_display else
+            "节点: " + footer_metrics.elidedText(node, Qt.ElideRight, footer_budget))
+
+    def resizeEvent(self, event):
+        super().resizeEvent(event)
+        if hasattr(self, "endpoint_pill"):
+            self._refresh_endpoint_text()
 
     def apply_active(self, mode):
         self.china_card.set_active(mode == "china")
@@ -1945,16 +2216,21 @@ class MainWindow(QMainWindow):
         self.usa_card.set_pending(mode == "usa")
 
     def set_status(self, title, detail, error, tone=None):
+        """Show the status callout; tone="busy" adds a spinner for long tasks."""
         self.status_panel.setVisible(True)
         is_error = bool(error)
         is_running = (not is_error and tone == "running")
         is_china = (not is_error and tone == "china")
+        is_busy = (not is_error and tone == "busy")
         self.status_panel.setProperty("error", "true" if is_error else "false")
         self.status_panel.setProperty("running", "true" if is_running else "false")
         self.status_panel.setProperty("china", "true" if is_china else "false")
+        self.status_panel.setProperty("busy", "true" if is_busy else "false")
         _repolish(self.status_panel)
         _repolish(self.status_title)
         _repolish(self.status_detail)
+        self.claude_card.status_icon.setVisible(not is_busy)
+        self.claude_card.status_spinner.setVisible(is_busy)
         if is_error:
             _set_label_icon(
                 self.claude_card.status_icon, "alert_octagon", PALETTE["danger_dot"], 16)
@@ -1974,6 +2250,7 @@ class MainWindow(QMainWindow):
 
     def hide_status(self):
         self.status_panel.setVisible(False)
+        self.claude_card.status_spinner.setVisible(False)
         self.fit_height()
         self._schedule_fit_height()
 
@@ -2020,17 +2297,14 @@ class MainWindow(QMainWindow):
             self._initial_focus_done = True
             if self.focusWidget() in (None, self.endpoint_pill, self.settings_button):
                 self.centralWidget().setFocus()
+        self._refresh_endpoint_text()
         self._schedule_fit_height()
 
     def closeEvent(self, event):
         if self.on_close is not None:
             self.on_close(event)
             return
-        if self.exit_allowed:
-            event.accept()
-        else:
-            event.ignore()
-            self.hide()
+        event.accept()
 
 
 class ApplyTask(QThread):
@@ -2091,18 +2365,12 @@ class SafeLaunchTask(QThread):
             claude_desktop.close_claude_desktop(
                 graceful=False, block_network=True)
             state = self.service.read()
-            effective_lang = (
-                getattr(state, "languages", "")
-                or getattr(state, "browser_languages", "")
-                or ""
-            ).lower()
-            is_usa = (
-                state.timezone_id.lower() == USA_TZ.lower()
-                and (not effective_lang or effective_lang.startswith("en"))
-            )
+            node = getattr(self.proxy, "get_target_node", lambda: "")()
+            is_usa = _overseas_state_matches(
+                state, target_region.applied_region(), node, strict=True)
             usa_proxy_ok, _reason = self.proxy.verify_usa_active()
             if not is_usa or not usa_proxy_ok:
-                self.progress.emit("正在自动切换到美国模式并启用目标节点…")
+                self.progress.emit("正在自动切换到海外模式并启用目标节点…")
                 self.workflow.apply("usa", self.progress.emit)
 
             self.progress.emit("正在执行启动前安全检查…")
@@ -2120,7 +2388,8 @@ class SafeLaunchTask(QThread):
             if self.isInterruptionRequested():
                 raise RuntimeError("紧急保护已触发，已取消本次启动。")
             monitor = claude_desktop.EnvironmentMonitor(
-                self.service, self.proxy)
+                self.service, self.proxy,
+                expected_region=target_region.applied_region())
             monitor.proxy_port = upstream_port
             for entry in report.get("items", []):
                 if entry.get("name") == risk_check.ITEM_NAMES[1]:
@@ -2224,6 +2493,28 @@ class StartupRegisterTask(QThread):
             self.failed.emit(error)
 
 
+def _overseas_state_matches(state, applied, node, strict=False):
+    """Whether Windows/Edge still carry the overseas region applied for node.
+
+    strict (safe launch) also requires that the region on record was applied
+    for exactly this node, so a node change or a pre-upgrade setup re-applies.
+    """
+    timezone_id = getattr(state, "timezone_id", "")
+    if (not isinstance(timezone_id, str)
+            or timezone_id.lower() != applied.timezone_id.lower()):
+        return False
+    languages = (getattr(state, "languages", "")
+                 or getattr(state, "browser_languages", "") or "")
+    languages = languages.lower() if isinstance(languages, str) else ""
+    primary = languages.split(",")[0].strip().split("-")[0]
+    if languages and primary != applied.primary_language:
+        return False
+    node = node.strip() if isinstance(node, str) else ""
+    if strict:
+        return bool(node) and applied.node == node
+    return not applied.node or not node or applied.node == node
+
+
 def _format_drift_label(reason):
     text = str(reason or "").lower()
     if "rule" in text:
@@ -2248,6 +2539,7 @@ class Controller(QObject):
     risk_completed = Signal(object)
     emergency_cutoff = Signal(str)
     background_failure = Signal(object, str, object)
+    exiting = Signal()
 
     def __init__(self, window, preview=False, service=None, browser=None,
                  proxy=None, risk_runner=None):
@@ -2285,6 +2577,7 @@ class Controller(QObject):
         self._has_explicit_status = False
         self._explicit_status_kind = None
         self._drift_label = "→ rule"
+        self._cleaned_up = False
         self.background_failure.connect(self._on_background_cutoff)
 
         if not preview:
@@ -2293,9 +2586,9 @@ class Controller(QObject):
             self.window.set_firewall_badge(self._firewall_blocked)
 
         self.window.apply_button.clicked.connect(
-            lambda: self.switch_mode(self.target_mode))
-        self.window.china_card.clicked.connect(lambda: self.switch_mode("china"))
-        self.window.usa_card.clicked.connect(lambda: self.switch_mode("usa"))
+            lambda: self.request_switch(self.target_mode))
+        self.window.china_card.clicked.connect(lambda: self.request_switch("china"))
+        self.window.usa_card.clicked.connect(lambda: self.request_switch("usa"))
         self.window.launch_button.clicked.connect(self.safe_launch_claude)
         self.window.kill_button.clicked.connect(self.close_claude)
         self.window.claude_card.quick_fix_btn.clicked.connect(
@@ -2352,28 +2645,41 @@ class Controller(QObject):
             browser or WindowsBrowserLifecycle(),
             proxy or ClashProxySwitch())
 
+    def _cleanup_for_exit(self):
+        if self._cleaned_up:
+            return
+        self._cleaned_up = True
+        if not self.preview:
+            import protected_session
+            protected_session.close_gate("保护程序退出")
+            claude_desktop.cut_off_claude_traffic("保护程序退出")
+            protected_session.stop()
+        self.timer.stop()
+        for task in (self._ip_task, self._detect_ip_task, self._risk_task,
+                     self._nodes_task, self._process_details_task,
+                     self._startup_task):
+            if task is not None and task.isRunning():
+                task.wait(1500)
+
     def _on_close(self, event):
         if self.busy:
             event.ignore()
             self._set_explicit_status(
-                "正在执行操作，请稍候", "当前任务完成后即可关闭窗口。", False)
+                "正在执行操作，请稍候", "当前任务完成后即可关闭窗口。", False,
+                tone="busy")
             return
-        if self.window.exit_allowed:
-            if not self.preview:
-                import protected_session
-                protected_session.close_gate("保护程序退出")
-                claude_desktop.cut_off_claude_traffic("保护程序退出")
-                protected_session.stop()
-            self.timer.stop()
-            for task in (self._ip_task, self._detect_ip_task, self._risk_task,
-                         self._nodes_task, self._process_details_task,
-                         self._startup_task):
-                if task is not None and task.isRunning():
-                    task.wait(1500)
-            event.accept()
+        if (not self.window.exit_allowed and not self.preview
+                and self.window.claude_card._running
+                and not self.window.confirm(
+                    "退出 Claude Guard",
+                    "退出后会关闭保护网关，正在运行的 Claude Desktop 将被切断网络。"
+                    "\n\n确定退出吗？",
+                    "退出并切断")):
+            event.ignore()
             return
-        event.ignore()
-        self.window.hide()
+        self._cleanup_for_exit()
+        event.accept()
+        self.exiting.emit()
 
     def toggle_settings(self):
         self.window.toggle_settings()
@@ -2462,6 +2768,24 @@ class Controller(QObject):
                 "请选择目标节点", "请先刷新并在下拉列表中选择 Clash 目标节点。", True)
             return
         ip_value = str(updates.get("staticIp") or "").strip()
+        current = risk_check.load_settings()
+        auto_switch_china = (
+            bool(updates["autoSwitchChinaOnClose"])
+            if "autoSwitchChinaOnClose" in updates
+            else bool(current.get("autoSwitchChinaOnClose", False))
+        )
+        if self.window.claude_card._running or self.busy:
+            unchanged = (
+                str(current.get("targetNode") or "").strip() == target_node
+                and str(current.get("staticIpMode") or "auto") == mode
+                and (mode == "auto"
+                     or str(current.get("staticIp") or "").strip() == ip_value))
+            if not unchanged:
+                self._set_explicit_status(
+                    "Claude 运行中，暂不能修改节点与 IP 设置",
+                    "守护正按启动时的节点与出口 IP 校验，修改会立即触发断流。"
+                    "请先“安全关闭 Claude”，再保存新设置。", True)
+                return
         if mode == "manual":
             if not risk_check.public_ipv4(ip_value):
                 self._set_explicit_status(
@@ -2470,10 +2794,13 @@ class Controller(QObject):
             detail_msg = "目标节点：{} · 手动指定 IP：{}".format(target_node, ip_value)
         else:
             detail_msg = "目标节点：{} · 安全启动时实测并绑定出口 IP".format(target_node)
+        if auto_switch_china:
+            detail_msg += " · 关闭 Claude 后自动切回中国模式"
         saved_payload = {
             "targetNode": target_node,
             "staticIpMode": mode,
             "staticIp": ip_value,
+            "autoSwitchChinaOnClose": auto_switch_china,
         }
         risk_check.save_settings(saved_payload)
         self.window.settings_card.mark_saved(saved_payload)
@@ -2481,9 +2808,48 @@ class Controller(QObject):
             self.monitor.set_baseline_ip("")
         self.window.set_endpoint(saved_payload, self._active_whitelist_ip())
         self.window.settings_card.setVisible(False)
-        self._set_explicit_status("节点与 IP 设置已保存", detail_msg, False)
+        try:
+            region, region_error = target_region.predicted_region(target_node), ""
+        except target_region.TargetRegionError as restricted:
+            region, region_error = None, str(restricted)
+        if self.busy:
+            self._sync_target_region(target_node)
+        else:
+            self.read_state()
+        if region_error:
+            self._set_explicit_status(
+                "设置已保存，但该节点不能用于 Claude", region_error, True)
+        else:
+            reapply = (
+                "\n当前仍是上一个节点的海外配置，请重新切换以应用新节点。"
+                if self.current_mode is None
+                and target_region.applied_region().node not in ("", target_node)
+                else "")
+            self._set_explicit_status(
+                "节点与 IP 设置已保存",
+                detail_msg + "\n海外模式预计使用：{}；{}，切换时以出口实测为准。{}".format(
+                    region.describe(),
+                    target_region.SOURCE_LABELS.get(region.source, ""),
+                    reapply),
+                False)
         self.window._schedule_fit_height()
         self._refresh_claude_status()
+
+    def _sync_target_region(self, node=None):
+        """Refresh the overseas card; returns (region, restriction message)."""
+        settings = risk_check.load_settings()
+        node = str(settings.get("targetNode") if node is None else node or "").strip()
+        applied = target_region.applied_region(settings)
+        if self.current_mode == "usa":
+            region, error = applied, ""
+        else:
+            try:
+                region, error = target_region.predicted_region(node, settings), ""
+            except target_region.TargetRegionError as restricted:
+                region, error = target_region.DEFAULT_REGION, str(restricted)
+        self.window.set_target_region(region, error)
+        self._update_clocks()
+        return region, error
 
     def _on_toggle_processes(self, _expanded):
         self._refresh_claude_status()
@@ -2555,8 +2921,10 @@ class Controller(QObject):
                 summary = "检测到出站阻止规则，点击查看进程确认零残留"
             else:
                 summary = "未确认出站阻止规则，支持启动前检查与定期监测"
-            if (self._was_claude_running and not running
-                    and not self.cutoff_triggered and not self.busy):
+            claude_just_exited = (
+                self._was_claude_running and not running
+                and not self.cutoff_triggered and not self.busy)
+            if claude_just_exited:
                 import protected_session
                 try:
                     protected_session.stop()
@@ -2586,8 +2954,18 @@ class Controller(QObject):
                 self.state_changed.emit()
             if self.window.claude_card._processes_expanded:
                 self._refresh_process_details()
+            if claude_just_exited and self._should_auto_switch_china_on_close():
+                self.switch_mode("china")
         except Exception:
             pass
+
+    def _should_auto_switch_china_on_close(self):
+        if self.preview or self.busy or self.cutoff_triggered:
+            return False
+        settings = risk_check.load_settings()
+        if not bool(settings.get("autoSwitchChinaOnClose", False)):
+            return False
+        return self.current_mode != "china"
 
     def _start_ip_guard(self):
         task = IpMonitorTask(self.monitor)
@@ -2685,11 +3063,16 @@ class Controller(QObject):
     def read_state(self):
         try:
             state = self.service.read()
+            settings = risk_check.load_settings()
+            applied = target_region.applied_region(settings)
             current = (
-                "usa" if state.timezone_id.lower() == USA_TZ.lower()
-                else "china" if state.timezone_id.lower() == CHINA_TZ.lower()
+                "china" if state.timezone_id.lower() == CHINA_TZ.lower()
+                else "usa"
+                if _overseas_state_matches(
+                    state, applied, settings.get("targetNode"))
                 else None)
             self.current_mode = current
+            self._sync_target_region()
             if not self.busy and not self.switch_failed:
                 self.tray_status = (APP_TITLE + " · 已触发紧急保护"
                                     if self.cutoff_triggered else self.risk_status
@@ -2707,6 +3090,18 @@ class Controller(QObject):
             self.window.set_apply_enabled(False)
             self.tray_status = APP_TITLE + " · 读取失败"
         self.state_changed.emit()
+
+    def request_switch(self, target):
+        """User-initiated switch: confirm before China mode closes a running Claude."""
+        if (target == "china" and not self.busy and not self.preview
+                and self.window.claude_card._running
+                and not self.window.confirm(
+                    "切回中国模式",
+                    "切回中国模式会先安全关闭正在运行的 Claude Desktop，"
+                    "并锁定它的出站流量。\n\n确定继续吗？",
+                    "关闭 Claude 并切换")):
+            return
+        self.switch_mode(target)
 
     def switch_mode(self, target, force=False):
         if not force and not self.cutoff_triggered and target == self.current_mode:
@@ -2736,7 +3131,7 @@ class Controller(QObject):
         self._has_explicit_status = True
         self.window.set_status(
             "正在安全启动 Claude Desktop",
-            "正在准备环境，完成后执行启动前安全检测…", False)
+            "正在准备环境，完成后执行启动前安全检测…", False, tone="busy")
         task = SafeLaunchTask(self.workflow, self.service, self.proxy)
         generation = self._launch_generation
         task.protection_callback = lambda reason, error: (
@@ -2820,7 +3215,8 @@ class Controller(QObject):
         self.window.set_apply_enabled(False)
         self._set_explicit_status(
             "正在安全关闭 Claude Desktop",
-            "正在终止 Claude 主程序、子进程与后台服务并锁定防火墙…", False)
+            "正在终止 Claude 主程序、子进程与后台服务并锁定防火墙…", False,
+            tone="busy")
         task = CloseClaudeTask()
         self._close_task = task
         task.progress.connect(self._on_progress)
@@ -2831,6 +3227,7 @@ class Controller(QObject):
 
     def _on_close_claude_done(self):
         self.cutoff_triggered = False
+        self._was_claude_running = False
         self.window.usa_card.set_drift(False)
         self._firewall_blocked = claude_desktop.is_traffic_blocked()
         self.risk_status = None
@@ -2844,6 +3241,9 @@ class Controller(QObject):
         self.busy = False
         self.read_state()
         self._refresh_claude_status()
+        if (not self.window.claude_card._running
+                and self._should_auto_switch_china_on_close()):
+            self._apply("china", close_claude_first=False)
 
     def _on_close_claude_failed(self, error):
         write_error(error)
@@ -2861,7 +3261,8 @@ class Controller(QObject):
         self.window.risk_card.set_checking()
         self._set_explicit_status(
             "正在执行安全检测",
-            "正在检测出口 IP、DNS、UDP 出口（STUN）、系统时区与 Edge 网页语言配置…", False)
+            "正在检测出口 IP、DNS、UDP 出口（STUN）、系统时区与 Edge 网页语言配置…", False,
+            tone="busy")
         self._start_risk()
 
     def show_startup_error(self, error):
@@ -2871,7 +3272,7 @@ class Controller(QObject):
         self.tray_status = APP_TITLE + " · 开机启动失败"
         self.state_changed.emit()
 
-    def _apply(self, target):
+    def _apply(self, target, close_claude_first=None):
         if self.busy or self.preview:
             return
         self.busy = True
@@ -2887,10 +3288,13 @@ class Controller(QObject):
         if target == "usa":
             self.window.risk_card.set_preparing()
         self._set_explicit_status(
-            "正在切换到" + RegionProfile.for_mode(target).name + "模式",
-            "正在准备浏览器会话与代理配置…", False)
+            "正在切换到中国模式" if target == "china"
+            else "正在切换到海外模式（目标节点：{}）".format(
+                risk_check.load_settings().get("targetNode") or "未指定"),
+            "正在准备浏览器会话与代理配置…", False, tone="busy")
         self.target_mode = target
-        close_claude_first = (target == "china")
+        if close_claude_first is None:
+            close_claude_first = (target == "china")
         task = ApplyTask(self.workflow, target, close_claude_first)
         self._apply_task = task
         task.progress.connect(self._on_progress)
@@ -2923,10 +3327,15 @@ class Controller(QObject):
             self.read_state()
             self._refresh_claude_status()
         else:
+            self.current_mode = target
             self.window.risk_card.set_checking()
+            self._sync_target_region()
+            region = target_region.applied_region()
             self._set_explicit_status(
-                "美国模式已切换，正在检测风险",
-                "正在检测出口 IP、DNS、UDP 出口（STUN）、系统时区与 Edge 网页语言配置…", False)
+                "已切换到{}模式（{}），正在检测风险".format(
+                    region.country, region.place),
+                "正在检测出口 IP、DNS、UDP 出口（STUN）、系统时区与 Edge 网页语言配置…", False,
+                tone="busy")
             self._start_risk()
 
     def _on_apply_failed(self, error):
@@ -2974,10 +3383,17 @@ class Controller(QObject):
                 tone="running" if running else "neutral",
                 kind="risk_done")
         else:
+            region = self.window.target_region()
+            idle_detail = (
+                "所有检测项已通过；当前为{}模式（{}时间 · {}网页语言）。".format(
+                    region.country, region.place,
+                    target_region.language_label(region.languages))
+                if self.current_mode == "usa"
+                else "检测已完成，请查看安全检测结果。")
             self._set_explicit_status(
                 report["title"],
                 "所有检测项已通过，Claude 仍在受控运行。"
-                if running else "检测已完成，请查看安全检测结果。",
+                if running else idle_detail,
                 False, tone="running", kind="risk_done")
         self.busy = False
         self.read_state()
@@ -2999,12 +3415,11 @@ class Controller(QObject):
 
     def _update_clocks(self):
         now = datetime.now(timezone.utc)
-        self._update_clock("china", CHINA_TZ, now)
-        self._update_clock("usa", USA_TZ, now)
+        self._update_clock("china", "Asia/Shanghai", now)
+        self._update_clock(
+            "usa", self.window.target_region().iana_timezone, now)
 
-    def _update_clock(self, prefix, windows_zone, now):
-        name = ("Asia/Shanghai" if windows_zone == CHINA_TZ
-                else "America/Los_Angeles")
+    def _update_clock(self, prefix, name, now):
         try:
             local = now.astimezone(ZoneInfo(name))
             offset = local.utcoffset()
@@ -3035,22 +3450,28 @@ class TrayHost(QObject):
         self.tray = QSystemTrayIcon(QIcon(str(ICON_PATH)))
         self.tray.setToolTip(APP_TITLE)
         menu = QMenu()
+        self.status_action = QAction(APP_TITLE, menu)
+        self.status_action.setEnabled(False)
         self.open_action = QAction("打开主窗口", menu)
         self.launch_action = QAction("安全启动 Claude", menu)
         self.kill_action = QAction("安全关闭 Claude", menu)
         self.china_action = QAction("切回中国模式", menu)
-        self.usa_action = QAction("切至美国模式", menu)
+        self.usa_action = QAction("切至海外模式", menu)
         self.quit_action = QAction("退出", menu)
 
         self.open_action.triggered.connect(self.show_window)
         self.launch_action.triggered.connect(controller.safe_launch_claude)
         self.kill_action.triggered.connect(controller.close_claude)
+        self.china_action.setCheckable(True)
+        self.usa_action.setCheckable(True)
         self.china_action.triggered.connect(
-            lambda: controller.switch_mode("china"))
+            lambda: controller.request_switch("china"))
         self.usa_action.triggered.connect(
-            lambda: controller.switch_mode("usa"))
-        self.quit_action.triggered.connect(self.try_exit)
+            lambda: controller.request_switch("usa"))
+        self.quit_action.triggered.connect(self.confirm_exit)
 
+        menu.addAction(self.status_action)
+        menu.addSeparator()
         menu.addAction(self.open_action)
         menu.addSeparator()
         menu.addAction(self.launch_action)
@@ -3068,6 +3489,7 @@ class TrayHost(QObject):
         controller.state_changed.connect(self.update_state)
         controller.risk_completed.connect(self.on_risk_completed)
         controller.emergency_cutoff.connect(self.on_emergency_cutoff)
+        controller.exiting.connect(self._on_exiting)
         self.update_state()
 
     def _activated(self, reason):
@@ -3081,11 +3503,33 @@ class TrayHost(QObject):
         self.window.raise_()
         self.window.activateWindow()
 
+    def confirm_exit(self):
+        """Tray "退出": warn first, because exiting cuts Claude's network."""
+        if self.controller.is_busy:
+            return False
+        if self.window.claude_card._running and not self.window.confirm(
+                "退出 Claude Guard",
+                "退出后会关闭保护网关，正在运行的 Claude Desktop 将被切断网络。"
+                "\n\n确定退出吗？",
+                "退出并切断"):
+            return False
+        return self.try_exit()
+
+    def _on_exiting(self):
+        self.tray.hide()
+        QApplication.quit()
+
     def try_exit(self):
         if self.controller.is_busy:
             return False
         self.window.exit_allowed = True
         self.tray.hide()
+        if self.window.isVisible():
+            self.window.close()
+        else:
+            cleanup = getattr(self.controller, "_cleanup_for_exit", None)
+            if callable(cleanup):
+                cleanup()
         QApplication.quit()
         return True
 
@@ -3112,7 +3556,16 @@ class TrayHost(QObject):
         self.china_action.setEnabled(enabled)
         self.usa_action.setEnabled(enabled)
         self.quit_action.setEnabled(enabled)
+        current = getattr(self.controller, "current_mode", None)
+        current = current if isinstance(current, str) else None
+        cutoff = getattr(self.controller, "cutoff_triggered", False) is True
+        region = self.window.target_region()
+        self.usa_action.setText(f"切至{region.country}模式（{region.place}）")
+        for mode, action in (("china", self.china_action), ("usa", self.usa_action)):
+            action.setChecked(current == mode)
+            action.setEnabled(enabled and (current != mode or cutoff))
         text = self.controller.tray_status_text
+        self.status_action.setText(text)
         self.tray.setToolTip(text[:63])
 
 
@@ -3314,15 +3767,16 @@ def main(arguments=None):
             lambda: controller.is_busy)
         app.installNativeEventFilter(message_filter)
         if preview:
+            # No tray icon in preview: closing the window must really exit.
+            window.exit_allowed = True
+            app.setQuitOnLastWindowClosed(True)
             window.set_apply_enabled(False)
             window.show()
         elif startup:
             QTimer.singleShot(0, lambda: controller.switch_mode("china", force=True))
-            controller.start_startup_registration()
         else:
             if tray:
                 tray.show_window()
-            controller.start_startup_registration()
         result = app.exec()
         if tray:
             tray.tray.hide()

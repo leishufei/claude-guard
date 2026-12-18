@@ -9,10 +9,34 @@ from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtCore import QEvent, QObject
+from PySide6.QtWidgets import QApplication, QLabel, QWidget
 
 import claude_tool
 import risk_check
+
+
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
 
 
 class RiskUiStateTests(unittest.TestCase):
@@ -166,6 +190,10 @@ class RiskUiStateTests(unittest.TestCase):
         service, proxy, workflow = Mock(), Mock(), Mock()
         service.read.return_value.timezone_id = claude_tool.USA_TZ
         proxy.verify_usa_active.return_value = (True, "OK")
+        proxy.get_target_node.return_value = "US 01"
+        applied = claude_tool.target_region.TargetRegion(**{
+            **claude_tool.target_region.DEFAULT_REGION.to_dict(),
+            "source": "exit_ip", "node": "US 01"})
         task = claude_tool.SafeLaunchTask(workflow, service, proxy)
         failures = []
         task.failed.connect(lambda error, report: failures.append(error))
@@ -182,7 +210,8 @@ class RiskUiStateTests(unittest.TestCase):
                    return_value=[r"C:\Claude\Claude.exe"]), patch(
                 "claude_tool.risk_check._clash_mixed_port", return_value=7890), patch(
                 "claude_tool.risk_check.run_checks", return_value=report) as checks, patch(
-                "claude_tool.claude_desktop.launch_claude_desktop") as launch:
+                "claude_tool.claude_desktop.launch_claude_desktop") as launch, patch(
+                "claude_tool.target_region.applied_region", return_value=applied):
             task.run()
         self.assertEqual(len(failures), 1)
         self.assertIsInstance(
@@ -326,6 +355,52 @@ class RiskUiStateTests(unittest.TestCase):
         tray.update_state()
         self.assertFalse(tray.launch_action.isEnabled())
         self.assertEqual(tray.launch_action.text(), "Claude 已运行")
+
+    def test_updating_process_and_risk_rows_never_shows_top_level_windows(self):
+        class TopLevelShowSpy(QObject):
+            def __init__(self):
+                super().__init__()
+                self.shown_windows = []
+
+            def eventFilter(self, obj, event):
+                if (event.type() == QEvent.Show
+                        and isinstance(obj, QWidget)
+                        and obj.isWindow()):
+                    self.shown_windows.append(obj)
+                return False
+
+        window, _controller = self._controller()
+        window.claude_card.set_processes_expanded(True)
+        window.risk_card.set_expanded(True)
+
+        spy = TopLevelShowSpy()
+        self.app.installEventFilter(spy)
+        try:
+            window.claude_card.set_runtime_details({
+                "processes": [
+                    {"pid": 1001, "name": "claude.exe", "role": "主进程", "memory_mb": 228.0},
+                    {"pid": 1002, "name": "claude.exe", "role": "工作子进程", "memory_mb": 145.0},
+                    {"pid": 1003, "name": "claude.exe", "role": "工作子进程", "memory_mb": 62.0},
+                ],
+                "service_running": True,
+                "firewall_blocked": False,
+            }, active_ip="192.6.82.171", wfp_isolated=True)
+            window.claude_card.set_runtime_details({
+                "processes": [],
+                "service_running": False,
+                "firewall_blocked": True,
+            })
+            window.risk_card.set_checking()
+            window.risk_card.set_items([
+                {"name": "出口 IP", "status": "pass", "detail": "美国"},
+                {"name": "系统时区", "status": "risk", "detail": "不匹配"},
+            ], auto_expand_on_risk=False)
+            window.risk_card.reset()
+            self.app.processEvents()
+        finally:
+            self.app.removeEventFilter(spy)
+
+        self.assertEqual(spy.shown_windows, [])
 
 
 if __name__ == "__main__":

@@ -384,6 +384,7 @@ def load_settings(path=None):
         "staticIp": DEFAULT_STATIC_IP,
         "targetNode": DEFAULT_TARGET_NODE,
         "staticIpMode": "auto",
+        "autoSwitchChinaOnClose": False,
     }
     try:
         with open(path, encoding="utf-8") as file:
@@ -393,6 +394,8 @@ def load_settings(path=None):
                 value.setdefault(key, entry)
             value["targetNode"] = str(value.get("targetNode") or "").strip()
             value["staticIpMode"] = _normalize_mode(value.get("staticIpMode"))
+            value["autoSwitchChinaOnClose"] = bool(
+                value.get("autoSwitchChinaOnClose", False))
             return value
     except (OSError, ValueError):
         pass
@@ -414,6 +417,8 @@ def save_settings(updates, path=None):
     if isinstance(updates, dict):
         current.update(updates)
     current["staticIpMode"] = _normalize_mode(current.get("staticIpMode"))
+    current["autoSwitchChinaOnClose"] = bool(
+        current.get("autoSwitchChinaOnClose", False))
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
@@ -689,7 +694,8 @@ def device_item(risk, geography, edge_state, local_offset=None,
         return item(ITEM_NAMES[8], "unknown", "无法读取 Edge 设备信息")
     country_code = str(
         risk.get("countryCode") or geography.get("country_code") or "").upper()
-    timezone_name = risk.get("timezone") or CC_TO_TZ.get(country_code)
+    timezone_name = (risk.get("timezone") or geography.get("timezone")
+                     or CC_TO_TZ.get(country_code))
     claude_offset = _zone_offset_minutes(timezone_name)
     if local_offset is None:
         local_offset = _local_offset_minutes()

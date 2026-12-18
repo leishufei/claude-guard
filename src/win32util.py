@@ -1,6 +1,7 @@
 """Small Win32 helpers used by the region switch application."""
 
 import ctypes
+import msvcrt
 import os
 import subprocess
 import sys
@@ -39,6 +40,12 @@ TH32CS_SNAPPROCESS = 0x00000002
 SC_MANAGER_CONNECT = 0x0001
 SERVICE_QUERY_STATUS = 0x0004
 SERVICE_RUNNING = 4
+GENERIC_READ = 0x80000000
+FILE_SHARE_READ = 0x00000001
+FILE_SHARE_WRITE = 0x00000002
+FILE_SHARE_DELETE = 0x00000004
+OPEN_EXISTING = 3
+FILE_ATTRIBUTE_NORMAL = 0x00000080
 INVALID_HANDLE_VALUE = wintypes.HANDLE(-1).value
 
 
@@ -141,6 +148,10 @@ kernel32.ProcessIdToSessionId.argtypes = [
 kernel32.ProcessIdToSessionId.restype = wintypes.BOOL
 kernel32.GetFileAttributesW.argtypes = [wintypes.LPCWSTR]
 kernel32.GetFileAttributesW.restype = wintypes.DWORD
+kernel32.CreateFileW.argtypes = [
+    wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+    wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+kernel32.CreateFileW.restype = wintypes.HANDLE
 kernel32.ReplaceFileW.argtypes = [
     wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.LPCWSTR,
     wintypes.DWORD, wintypes.LPVOID, wintypes.LPVOID]
@@ -230,7 +241,12 @@ shell32.ShellExecuteW.restype = wintypes.HINSTANCE
 
 
 def _last_error(message):
-    return OSError(ctypes.get_last_error(), message)
+    code = ctypes.get_last_error()
+    detail = ctypes.FormatError(code).strip() if code else ""
+    if detail:
+        base = message.rstrip("。.")
+        return OSError(code, "{}（{}）".format(base, detail))
+    return OSError(code, message)
 
 
 def is_admin():
@@ -351,6 +367,29 @@ def replace_file(destination, replacement, backup):
             str(destination), str(replacement),
             str(backup) if backup else None, 0, None, None):
         raise _last_error("无法原子替换文件。")
+
+
+def read_shared_bytes(path):
+    """Read a file with FILE_SHARE_DELETE so concurrent atomic saves succeed."""
+    handle = kernel32.CreateFileW(
+        str(path),
+        GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+        None,
+        OPEN_EXISTING,
+        FILE_ATTRIBUTE_NORMAL,
+        None,
+    )
+    if not handle or handle == INVALID_HANDLE_VALUE:
+        err = ctypes.get_last_error()
+        raise OSError(err, ctypes.FormatError(err), str(path), err)
+    try:
+        fd = msvcrt.open_osfhandle(int(handle), os.O_RDONLY)
+    except Exception:
+        kernel32.CloseHandle(handle)
+        raise
+    with os.fdopen(fd, "rb") as file:
+        return file.read()
 
 
 def enum_top_level_windows():
@@ -498,8 +537,11 @@ def start_process_with_explorer_token(executable, arguments, working_directory):
         startup.cb = ctypes.sizeof(startup)
         startup.lpDesktop = "winsta0\\default"
         info = PROCESS_INFORMATION()
+        # The duplicated Explorer token belongs to the active desktop session
+        # whose profile is already loaded; passing 0 avoids seclogon holding
+        # profile-cleanup process handles that can block MSIX updates (15616).
         if not advapi32.CreateProcessWithTokenW(
-                token, LOGON_WITH_PROFILE, None,
+                token, 0, None,
                 ctypes.create_unicode_buffer(command_line),
                 CREATE_UNICODE_ENVIRONMENT, None,
                 str(working_directory),

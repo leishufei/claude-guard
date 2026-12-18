@@ -12,6 +12,12 @@ def _is_transient_remote_failure(reason):
     return "超时" in text or text.startswith("无法确认出口 IP")
 
 
+def _is_transient_local_failure(reason):
+    text = str(reason or "")
+    return (text.startswith("读取系统时区/Edge 网页语言状态失败")
+            or text == "无法确认本地环境：检查超时")
+
+
 class RuntimeGuard:
     """Run independent probes with bounded waits and one failure callback.
 
@@ -24,7 +30,7 @@ class RuntimeGuard:
 
     def __init__(self, monitor, on_failure, local_interval=.1,
                  remote_interval=1.0, remote_timeout=None,
-                 remote_failure_threshold=1):
+                 remote_failure_threshold=1, local_failure_threshold=1):
         if local_interval <= 0 or remote_interval <= 0:
             raise ValueError("Guard intervals must be positive")
         self.monitor = monitor
@@ -33,6 +39,7 @@ class RuntimeGuard:
         self.remote_interval = remote_interval
         self.remote_timeout = remote_timeout
         self.remote_failure_threshold = max(1, int(remote_failure_threshold))
+        self.local_failure_threshold = max(1, int(local_failure_threshold))
         self._lock = threading.Lock()
         self._stop = None
         self.failed = False
@@ -123,15 +130,14 @@ class RuntimeGuard:
                 with self._lock:
                     initialized = (
                         self._stop is stop and remote in self._initial_passed)
-                can_retry = (
-                    remote
-                    and initialized
-                    and self.remote_failure_threshold > 1
-                    and _is_transient_remote_failure(reason)
-                )
+                threshold = (self.remote_failure_threshold if remote
+                             else self.local_failure_threshold)
+                is_transient = (_is_transient_remote_failure(reason) if remote
+                                else _is_transient_local_failure(reason))
+                can_retry = initialized and threshold > 1 and is_transient
                 if can_retry:
                     transient_failures += 1
-                    if transient_failures < self.remote_failure_threshold:
+                    if transient_failures < threshold:
                         if stop.wait(min(.5, interval)):
                             return
                         continue

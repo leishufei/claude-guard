@@ -29,6 +29,7 @@ class ProtectedSession:
             remote_interval=2.5,
             remote_timeout=7.0,
             remote_failure_threshold=3,
+            local_failure_threshold=3,
         )
 
     def start(self, binaries):

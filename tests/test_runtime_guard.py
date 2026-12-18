@@ -212,6 +212,41 @@ class RuntimeGuardTests(unittest.TestCase):
         self.assertTrue(done.wait(1))
         self.assertIn("9.9.9.9", failures[0])
 
+    def test_transient_local_read_failures_recover_until_threshold_while_drift_cuts_off(self):
+        responses = iter([
+            (True, "ok"),
+            (False, "读取系统时区/Edge 网页语言状态失败：[Errno 2] No such file or directory"),
+            (False, "读取系统时区/Edge 网页语言状态失败：[Errno 2] No such file or directory"),
+            (True, "ok"),
+            (False, "系统时区已变为 China Standard Time"),
+        ])
+        calls = []
+        done = threading.Event()
+        failures = []
+
+        def local():
+            res = next(responses)
+            calls.append(res)
+            return res
+
+        monitor = SimpleNamespace(
+            check_local=local,
+            check_remote_ip=lambda **_kwargs: (True, "ok"),
+        )
+        guard = RuntimeGuard(
+            monitor,
+            lambda reason: (failures.append(reason), done.set()),
+            local_interval=.01,
+            remote_interval=.01,
+            local_failure_threshold=3,
+        )
+        self.addCleanup(guard.stop)
+        guard.start()
+        self.assertTrue(guard.wait_ready(1))
+        self.assertTrue(done.wait(2))
+        self.assertEqual(len(calls), 5)
+        self.assertEqual(failures, ["系统时区已变为 China Standard Time"])
+
 
 if __name__ == "__main__":
     unittest.main()

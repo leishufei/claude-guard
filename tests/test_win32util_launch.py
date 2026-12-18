@@ -48,10 +48,22 @@ class ExplorerTokenLaunchTests(unittest.TestCase):
         self.assertIn("无法以普通权限启动目标程序", str(caught.exception))
         self.assertNotIn("Edge", str(caught.exception))
         self.assertEqual(caught.exception.errno, 5)
+        self.assertEqual(self.create.call_args.args[1], 0)
         self.assertEqual(self.create.call_args.args[3].value,
                          subprocess.list2cmdline([alias] + arguments))
         self.duplicate.assert_called_once_with(10)
         self.close.assert_called_once_with(123)
+
+
+class LastErrorFormattingTests(unittest.TestCase):
+
+    def test_last_error_includes_formatted_system_detail(self):
+        with patch("win32util.ctypes.get_last_error", return_value=15616), \
+                patch("win32util.ctypes.FormatError", return_value="正在更新。\r\n"):
+            error = win32util._last_error("无法以普通权限启动目标程序。")
+        self.assertEqual(error.errno, 15616)
+        self.assertIn("无法以普通权限启动目标程序", str(error))
+        self.assertIn("正在更新。", str(error))
 
 
 if __name__ == "__main__":

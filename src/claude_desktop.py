@@ -34,6 +34,7 @@ CLAUDE_EXE_NAMES = {
 }
 
 WM_MOUSEMOVE = 0x0200
+ERROR_PACKAGE_UPDATING = 15616
 
 
 @dataclass
@@ -629,6 +630,47 @@ def begin_safe_launch():
         _FIREWALL_LOCK.release()
 
 
+def _is_package_updating_error(error):
+    return (getattr(error, "errno", None) == ERROR_PACKAGE_UPDATING
+            or getattr(error, "winerror", None) == ERROR_PACKAGE_UPDATING)
+
+
+def _finish_servicing_claude_package():
+    """Complete a deferred MSIX update registration when no Claude process runs."""
+    if list_claude_processes(include_children=False):
+        return False
+    try:
+        packages = _find_registered_claude_packages()
+    except RuntimeError:
+        return False
+    if len(packages) != 1:
+        return False
+    location = packages[0]["InstallLocation"]
+    manifest = os.path.join(location, "AppxManifest.xml")
+    root = os.path.realpath(location)
+    if (os.path.commonpath([root, os.path.realpath(manifest)]) != root
+            or not os.path.isfile(manifest)):
+        return False
+    powershell = os.path.join(
+        os.environ.get("SystemRoot", r"C:\Windows"), "System32",
+        "WindowsPowerShell", "v1.0", "powershell.exe")
+    env = dict(os.environ)
+    env["CLAUDEGUARD_APPX_MANIFEST"] = manifest
+    script = (
+        "$ErrorActionPreference = 'Stop'; "
+        "Add-AppxPackage -DisableDevelopmentMode -Register "
+        "-ForceApplicationShutdown -Path $env:CLAUDEGUARD_APPX_MANIFEST "
+        "-ErrorAction Stop")
+    try:
+        result = subprocess.run(
+            [powershell, "-NoProfile", "-NonInteractive", "-Command", script],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=20, env=env, creationflags=subprocess.CREATE_NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return result.returncode == 0
+
+
 def launch_claude_desktop(binaries=None):
     """Unblock firewall and launch Claude Desktop at standard user integrity."""
     executable, working_dir = find_claude_launch_target()
@@ -644,9 +686,28 @@ def launch_claude_desktop(binaries=None):
             raise RuntimeError("无法安全解除 Claude 防火墙封锁，已取消启动。")
         if _EMERGENCY_CUTOFF.is_set():
             raise RuntimeError("启动期间触发紧急保护，已取消启动。")
-        win32util.start_process_with_explorer_token(
-            executable, network_isolation.build_launch_args(proxy_port),
-            working_dir)
+        try:
+            win32util.start_process_with_explorer_token(
+                executable, network_isolation.build_launch_args(proxy_port),
+                working_dir)
+        except OSError as error:
+            if not _is_package_updating_error(error):
+                raise
+            if not _finish_servicing_claude_package():
+                raise RuntimeError(
+                    "Claude Desktop 正在更新或等待完成包注册（错误 15616），"
+                    "请确认 Claude 已完全退出后重试。") from error
+            if _EMERGENCY_CUTOFF.is_set():
+                raise RuntimeError("启动期间触发紧急保护，已取消启动。") from error
+            executable, working_dir = find_claude_launch_target()
+            resolved_binaries = (find_all_claude_binaries()
+                                 if binaries is None else binaries)
+            network_isolation.ensure_proxy_isolation(resolved_binaries, proxy_port)
+            if _EMERGENCY_CUTOFF.is_set():
+                raise RuntimeError("启动期间触发紧急保护，已取消启动。") from error
+            win32util.start_process_with_explorer_token(
+                executable, network_isolation.build_launch_args(proxy_port),
+                working_dir)
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
         if list_claude_processes(include_children=False):
@@ -658,13 +719,21 @@ def launch_claude_desktop(binaries=None):
 class EnvironmentMonitor:
     """Monitors local environment (timezone, language, Clash) and exit IP."""
 
-    def __init__(self, region_service=None, clash_switch=None, proxy_port=None):
+    def __init__(self, region_service=None, clash_switch=None, proxy_port=None,
+                 expected_region=None):
         self.region_service = region_service or RegionService()
         self.clash_switch = clash_switch or ClashProxySwitch()
         self.proxy_port = (risk_check._clash_mixed_port()
                            if proxy_port is None else proxy_port)
         self.baseline_ip = ""
         self._session_pool = risk_check.ProxyConnectionPool()
+        self.expected_region = expected_region
+
+    def _expected_region(self):
+        if self.expected_region is not None:
+            return self.expected_region
+        import target_region
+        return target_region.applied_region()
 
     def set_baseline_ip(self, ip):
         self.baseline_ip = risk_check.public_ipv4(ip) if ip else ""
@@ -678,11 +747,15 @@ class EnvironmentMonitor:
         except Exception as error:
             return False, "读取系统时区/Edge 网页语言状态失败：{}".format(error)
 
-        if state.timezone_id.lower() != USA_TZ.lower():
-            return False, "系统时区已变为 {}".format(state.timezone_id)
+        import target_region
+        region = self._expected_region()
+        if state.timezone_id.lower() != region.timezone_id.lower():
+            return False, "系统时区已变为 {}（应为 {}）".format(
+                state.timezone_id, region.timezone_id)
 
         effective_lang = (state.languages or state.browser_languages or "").lower()
-        if not effective_lang.startswith("en"):
+        primary = effective_lang.split(",")[0].strip().split("-")[0]
+        if primary != region.primary_language:
             return False, "Edge 网页首选语言已变为 {}".format(
                 state.languages or state.browser_languages or "未知")
 
@@ -690,7 +763,9 @@ class EnvironmentMonitor:
         if not ok:
             return False, reason
 
-        return True, "洛杉矶时区 · 英语网页语言 · {}".format(reason)
+        return True, "{}时区 · {}网页语言 · {}".format(
+            region.place, target_region.language_label(region.languages),
+            reason)
 
     def check_remote_ip(self, deadline=None):
         """Compare the same explicit proxy route with the launch baseline."""

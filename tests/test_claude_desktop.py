@@ -19,6 +19,29 @@ import risk_check
 from region_core import CHINA_TZ, USA_TZ, RegionState
 
 
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
+
+
 class BinaryDiscoveryTests(unittest.TestCase):
 
     def setUp(self):
@@ -863,6 +886,45 @@ class EnvironmentMonitorTests(unittest.TestCase):
              patch.object(claude_desktop, "_run_system", side_effect=AssertionError("must not spawn sc.exe")):
             self.assertTrue(claude_desktop.is_cowork_service_running())
         svc.assert_called_once_with(claude_desktop.COWORK_SERVICE_NAME)
+
+    def test_launch_recovers_from_package_updating_error_15616(self):
+        updating_error = OSError(15616, "无法以普通权限启动目标程序（正在更新）")
+        with patch("claude_desktop._FIREWALL_LOCK", threading.RLock()), \
+                patch("claude_desktop._EMERGENCY_CUTOFF", threading.Event()), \
+                patch("protected_session.active_port", return_value=18080), \
+                patch("claude_desktop.find_claude_launch_target",
+                      return_value=(r"C:\Apps\claude-desktop.exe", r"C:\Claude")), \
+                patch("claude_desktop.find_all_claude_binaries",
+                      return_value=[r"C:\Claude\claude.exe"]), \
+                patch("claude_desktop.network_isolation.ensure_proxy_isolation") as isolate, \
+                patch("claude_desktop.allow_claude_traffic", return_value=True), \
+                patch("claude_desktop._finish_servicing_claude_package",
+                      return_value=True) as repair, \
+                patch("win32util.start_process_with_explorer_token",
+                      side_effect=[updating_error, 4321]) as start, \
+                patch("claude_desktop.list_claude_processes", return_value=[Mock()]):
+            self.assertTrue(claude_desktop.launch_claude_desktop())
+        repair.assert_called_once()
+        self.assertEqual(start.call_count, 2)
+        self.assertEqual(isolate.call_count, 2)
+
+    def test_launch_reports_clear_error_when_servicing_repair_fails(self):
+        updating_error = OSError(15616, "无法以普通权限启动目标程序")
+        with patch("claude_desktop._FIREWALL_LOCK", threading.RLock()), \
+                patch("claude_desktop._EMERGENCY_CUTOFF", threading.Event()), \
+                patch("protected_session.active_port", return_value=18080), \
+                patch("claude_desktop.find_claude_launch_target",
+                      return_value=(r"C:\Apps\claude-desktop.exe", r"C:\Claude")), \
+                patch("claude_desktop.find_all_claude_binaries",
+                      return_value=[r"C:\Claude\claude.exe"]), \
+                patch("claude_desktop.network_isolation.ensure_proxy_isolation"), \
+                patch("claude_desktop.allow_claude_traffic", return_value=True), \
+                patch("claude_desktop._finish_servicing_claude_package",
+                      return_value=False), \
+                patch("win32util.start_process_with_explorer_token",
+                      side_effect=updating_error):
+            with self.assertRaisesRegex(RuntimeError, "15616"):
+                claude_desktop.launch_claude_desktop()
 
 
 if __name__ == "__main__":

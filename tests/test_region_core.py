@@ -2,11 +2,35 @@ import json
 import sys
 import tempfile
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 import region_core
+
+
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
 
 
 def write_profile(root, languages, selected=None):
@@ -95,6 +119,27 @@ class EdgePreferencesTests(unittest.TestCase):
             encoding="utf-8")
         with self.assertRaises(RuntimeError):
             preferences.read()
+
+    def test_read_recovers_from_transient_missing_preferences(self):
+        preferences = region_core.EdgePreferences(
+            self.root, lambda: True)
+        pref_path = Path(self.root) / "Default" / "Preferences"
+        original_bytes = pref_path.read_bytes()
+        calls = []
+        real_read = region_core.win32util.read_shared_bytes
+
+        def flaky_read(path):
+            calls.append(Path(path).name)
+            if Path(path).name == "Preferences" and calls.count("Preferences") < 3:
+                raise FileNotFoundError(2, "No such file or directory", str(path))
+            return real_read(path)
+
+        with unittest.mock.patch.object(
+                region_core.win32util, "read_shared_bytes", side_effect=flaky_read):
+            snapshot = preferences.read()
+        self.assertEqual(snapshot.profile_name, "Default")
+        self.assertEqual(snapshot.original_bytes, original_bytes)
+        self.assertEqual(calls.count("Preferences"), 3)
 
 
 class ActiveProfileTests(unittest.TestCase):

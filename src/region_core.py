@@ -27,14 +27,26 @@ class RegionProfile:
     name: str
     timezone_id: str
     languages: str
+    place: str = ""
+    iana_timezone: str = ""
 
     @staticmethod
     def for_mode(mode):
+        """China is fixed; overseas ("usa") follows the last applied region."""
         if mode == "china":
-            return RegionProfile("china", "中国", CHINA_TZ, "zh-CN,zh")
+            return RegionProfile(
+                "china", "中国", CHINA_TZ, "zh-CN,zh", "北京", "Asia/Shanghai")
         if mode == "usa":
-            return RegionProfile("usa", "美国", USA_TZ, "en-US,en")
+            import target_region
+            return RegionProfile.for_region(target_region.applied_region())
         raise ValueError("无效的切换模式。")
+
+    @staticmethod
+    def for_region(region):
+        """Overseas profile for a resolved target_region.TargetRegion."""
+        return RegionProfile(
+            "usa", region.country, region.timezone_id, region.languages,
+            region.place, region.iana_timezone)
 
 
 @dataclass
@@ -66,9 +78,9 @@ class BrowserSnapshot:
     recovery_bytes: bytes = None
 
 
-def _default_is_running():
+def _default_is_running(user_data_root=None):
     from edge_lifecycle import is_edge_running
-    return is_edge_running()
+    return is_edge_running(user_data_root=user_data_root)
 
 
 def _parse_json(data):
@@ -116,14 +128,11 @@ def _same_bytes(first, second):
 class EdgePreferences:
     def __init__(self, user_data_root=None, is_running=None):
         self.root = os.path.abspath(user_data_root or EDGE_ROOT)
-        self.is_running = is_running or _default_is_running
+        self.is_running = is_running or (lambda: _default_is_running(self.root))
 
     def read(self):
         local_state_path = os.path.join(self.root, "Local State")
-        _reject_link(local_state_path)
-        with open(local_state_path, "rb") as file:
-            local_state_bytes = file.read()
-        state = _parse_json(local_state_bytes)
+        local_state_bytes, state = _read_json_with_retry(local_state_path)
         profile = _object_member(state, "profile", False)
         last_used = profile.get("last_used") if profile else None
         if (not isinstance(last_used, str)
@@ -138,10 +147,7 @@ class EdgePreferences:
                 != os.path.normcase(directory)):
             raise RuntimeError("Edge 配置路径不在预期用户数据目录中，已停止操作。")
         _reject_link(directory)
-        _reject_link(path)
-        with open(path, "rb") as file:
-            original = file.read()
-        preferences = _parse_json(original)
+        original, preferences = _read_json_with_retry(path)
         intl = _object_member(preferences, "intl", False)
         return BrowserSnapshot(
             profile_name=last_used,
@@ -264,6 +270,20 @@ def _reject_link(path):
     if win32util.is_reparse_point(path):
         raise RuntimeError(
             "Edge 配置使用了重解析路径，已停止操作以确保只修改目标配置。")
+
+
+def _read_json_with_retry(path, retries=6, delay=0.015):
+    """Read and parse an Edge JSON file, tolerating atomic ReplaceFileW saves."""
+    parent = os.path.dirname(path)
+    for attempt in range(retries + 1):
+        _reject_link(path)
+        try:
+            raw = win32util.read_shared_bytes(path)
+            return raw, _parse_json(raw)
+        except (OSError, RuntimeError):
+            if attempt >= retries or not os.path.isdir(parent):
+                raise
+            time.sleep(delay * (attempt + 1))
 
 
 def _stage(destination, value):
@@ -389,21 +409,23 @@ class RegionService:
             raise RuntimeError(
                 "读取时区与 Edge 语言配置失败：" + str(error)) from error
 
-    def apply(self, mode):
+    def apply(self, mode, profile=None):
         handle = win32util.create_mutex(APPLY_MUTEX_NAME)
         try:
             if not win32util.acquire_mutex(handle, 0):
                 raise RuntimeError(
                     "另一个环境切换操作正在进行，请等待完成后重试。")
             try:
-                self._apply_exclusive(mode)
+                self._apply_exclusive(mode, profile)
             finally:
                 win32util.release_mutex(handle)
         finally:
             win32util.close_handle(handle)
 
-    def _apply_exclusive(self, mode):
-        profile = RegionProfile.for_mode(mode)
+    def _apply_exclusive(self, mode, profile=None):
+        profile = profile or RegionProfile.for_mode(mode)
+        if profile.mode != mode:
+            raise ValueError("切换目标与地区配置不一致。")
         try:
             if self.system.is_browser_running():
                 raise RuntimeError(

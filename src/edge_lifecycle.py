@@ -12,6 +12,7 @@ import psutil
 import win32util
 from region_core import (
     APPLY_MUTEX_NAME, EDGE_ROOT, PROFILE_PATTERN, RegionService,
+    _read_json_with_retry,
 )
 
 EDGE_PROCESS = "msedge.exe"
@@ -62,19 +63,129 @@ def find_edge():
     raise RuntimeError("未找到可验证的 Microsoft Edge 安装，请先安装或修复 Edge。")
 
 
-def is_edge_running():
+def _normalize_user_data_path(path):
+    expanded = os.path.abspath(path)
+    try:
+        resolved = os.path.realpath(expanded)
+    except OSError:
+        resolved = expanded
+    return os.path.normcase(resolved.rstrip("\\"))
+
+
+def _extract_user_data_dir(arguments):
+    option = "--user-data-dir"
+    value = None
+    index = 1
+    while index < len(arguments):
+        argument = arguments[index]
+        lower = argument.lower()
+        directory = None
+        if lower.startswith(option + "="):
+            directory = argument[len(option) + 1:]
+        elif lower == option:
+            if (index + 1 >= len(arguments)
+                    or arguments[index + 1].startswith("--")):
+                raise RuntimeError(
+                    "Edge 用户数据目录参数缺少有效路径，已停止自动退出。")
+            index += 1
+            directory = arguments[index]
+        if directory is not None:
+            stripped = directory.strip().strip('"')
+            if not stripped:
+                raise RuntimeError(
+                    "Edge 用户数据目录参数缺少有效路径，已停止自动退出。")
+            value = stripped
+        index += 1
+    return value
+
+
+def _uses_isolated_user_data_dir(arguments, user_data_root):
+    directory = _extract_user_data_dir(arguments)
+    if directory is None:
+        return False
+    return (_normalize_user_data_path(directory)
+            != _normalize_user_data_path(user_data_root))
+
+
+def _has_isolated_edge_ancestor(process, user_data_root, _visited=None):
+    if _visited is None:
+        _visited = set()
+    pid = getattr(process, "pid", None)
+    if pid in _visited or len(_visited) >= 8:
+        return False
+    _visited.add(pid)
+    try:
+        parent = process.parent()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied,
+            AttributeError):
+        return False
+    if parent is None:
+        return False
+    try:
+        parent_name = parent.name()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied,
+            AttributeError):
+        return False
+    if not isinstance(parent_name, str) or parent_name.lower() != EDGE_PROCESS:
+        return False
+    try:
+        parent_cmdline = parent.cmdline()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess, psutil.AccessDenied,
+            AttributeError):
+        return False
+    if not isinstance(parent_cmdline, (list, tuple)):
+        return False
+    try:
+        if _uses_isolated_user_data_dir(parent_cmdline, user_data_root):
+            return True
+    except RuntimeError:
+        return False
+    return _has_isolated_edge_ancestor(parent, user_data_root, _visited)
+
+
+def _is_missing_process_error(error, pid):
+    code = getattr(error, "winerror", None)
+    if code is None:
+        code = getattr(error, "errno", None)
+    return code == 87 or not psutil.pid_exists(pid)
+
+
+def _pid_uses_isolated_user_data_dir(pid, user_data_root):
+    try:
+        process = psutil.Process(pid)
+        command_line = process.cmdline()
+    except (psutil.NoSuchProcess, psutil.ZombieProcess):
+        return True
+    except psutil.AccessDenied:
+        return False
+    try:
+        if _uses_isolated_user_data_dir(command_line, user_data_root):
+            return True
+    except RuntimeError:
+        return False
+    return _has_isolated_edge_ancestor(process, user_data_root)
+
+
+def is_edge_running(user_data_root=None):
     sid = win32util.current_sid()
     session = win32util.current_session_id()
+    expected_root = os.path.abspath(user_data_root or EDGE_ROOT)
     for pid, name, _ppid in win32util.snapshot_processes():
         if (name or "").lower() != EDGE_PROCESS:
             continue
         try:
-            if (win32util.process_session_id(pid) == session
-                    and win32util.process_sid(pid) == sid):
-                return True
-        except OSError:
-            if psutil.pid_exists(pid):
-                raise
+            if (win32util.process_session_id(pid) != session
+                    or win32util.process_sid(pid) != sid):
+                continue
+            if _pid_uses_isolated_user_data_dir(pid, expected_root):
+                continue
+            return True
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            continue
+        except OSError as error:
+            if _is_missing_process_error(error, pid):
+                continue
+            raise
     return False
 
 
@@ -99,12 +210,15 @@ class WindowsBrowserLifecycle:
                 if (win32util.process_session_id(pid) != self.session_id
                         or win32util.process_sid(pid) != self.sid):
                     continue
+                create_time = info["create_time"]
+                if create_time is None:
+                    continue
+                if not self._is_managed_process(process, pid, create_time):
+                    continue
                 executable = info["exe"] or win32util.process_image_path(pid)
                 if executable.lower() != self.executable.lower():
                     raise RuntimeError(
                         "检测到当前用户运行了其他路径的 Edge，请手动退出该浏览器后重试。")
-                create_time = info["create_time"]
-                self._check_arguments(process, pid, create_time)
                 result.append(BrowserProcessInfo(pid, create_time, executable))
             except (psutil.NoSuchProcess, psutil.ZombieProcess):
                 continue
@@ -114,6 +228,11 @@ class WindowsBrowserLifecycle:
                         "无法核对 Edge 进程身份，请手动完全退出 Edge 后重试。") from error
             except (FileNotFoundError, ProcessLookupError):
                 continue
+            except OSError as error:
+                if _is_missing_process_error(error, process.pid):
+                    continue
+                raise RuntimeError(
+                    "无法核对 Edge 进程身份，请手动完全退出 Edge 后重试。") from error
         return result
 
     def windows(self, processes):
@@ -248,42 +367,24 @@ class WindowsBrowserLifecycle:
         except psutil.NoSuchProcess:
             return
 
-    def _check_arguments(self, process, pid, create_time):
+    def _is_managed_process(self, process, pid, create_time):
         key = (pid, round(create_time, 3))
         if key in self.checked_arguments:
-            return
+            return self.checked_arguments[key]
         try:
             command_line = process.cmdline()
-        except (psutil.AccessDenied, psutil.NoSuchProcess):
-            return
-        self._validate_user_data_directory(command_line)
+        except (psutil.NoSuchProcess, psutil.ZombieProcess):
+            return False
+        except psutil.AccessDenied:
+            return True
+        user_data_root = getattr(
+            self, "user_data_root", os.path.abspath(EDGE_ROOT))
+        if (_uses_isolated_user_data_dir(command_line, user_data_root)
+                or _has_isolated_edge_ancestor(process, user_data_root)):
+            self.checked_arguments[key] = False
+            return False
         self.checked_arguments[key] = True
-
-    def _validate_user_data_directory(self, arguments):
-        option = "--user-data-dir"
-        index = 1
-        while index < len(arguments):
-            argument = arguments[index]
-            directory = None
-            if argument.lower().startswith(option + "="):
-                directory = argument[len(option) + 1:]
-            elif argument.lower() == option:
-                if (index + 1 >= len(arguments)
-                        or arguments[index + 1].startswith("--")):
-                    raise RuntimeError(
-                        "Edge 用户数据目录参数缺少有效路径，已停止自动退出。")
-                index += 1
-                directory = arguments[index]
-            if directory is not None:
-                if not directory.strip():
-                    raise RuntimeError(
-                        "Edge 用户数据目录参数缺少有效路径，已停止自动退出。")
-                path = os.path.abspath(directory).rstrip("\\")
-                expected = os.path.abspath(self.user_data_root).rstrip("\\")
-                if os.path.normcase(path) != os.path.normcase(expected):
-                    raise RuntimeError(
-                        "检测到使用独立用户数据目录的 Edge，请先手动退出该浏览器再切换。")
-            index += 1
+        return True
 
 
 def _same_process(first, second):
@@ -305,9 +406,8 @@ def _notify(progress, message):
 def read_active_profiles(user_data_root):
     path = os.path.join(user_data_root, "Local State")
     try:
-        with open(path, "rb") as file:
-            state = json.loads(file.read().decode("utf-8-sig"))
-    except (OSError, ValueError, RecursionError) as error:
+        _raw, state = _read_json_with_retry(path)
+    except (OSError, RuntimeError, ValueError, RecursionError) as error:
         raise RuntimeError(
             "Edge 会话配置无法读取，已停止自动退出。请先用 Edge 修复配置。") from error
     if not isinstance(state, dict):
@@ -330,10 +430,21 @@ def read_active_profiles(user_data_root):
     return result
 
 
+def _is_file_with_retry(path, retries=6, delay=0.015):
+    parent = os.path.dirname(path)
+    for attempt in range(retries + 1):
+        if os.path.isfile(path):
+            return True
+        if attempt >= retries or not os.path.isdir(parent):
+            return False
+        time.sleep(delay * (attempt + 1))
+    return False
+
+
 def _add_profile(result, name, user_data_root):
     if (not isinstance(name, str)
             or not PROFILE_PATTERN.fullmatch(name)
-            or not os.path.isfile(
+            or not _is_file_with_retry(
                 os.path.join(user_data_root, name, EDGE_PREFERENCES))):
         raise RuntimeError(
             "Edge 会话包含无法识别的配置，已停止自动退出。请手动保存会话后重试。")
@@ -342,10 +453,36 @@ def _add_profile(result, name, user_data_root):
 
 
 class ClaudeGuardWorkflow:
-    def __init__(self, service=None, browser=None, proxy=None):
+    def __init__(self, service=None, browser=None, proxy=None,
+                 region_resolver=None, region_store=None):
         self.service = service or RegionService()
         self.browser = browser or WindowsBrowserLifecycle()
         self.proxy = proxy
+        self.region_resolver = region_resolver
+        self.region_store = region_store
+        self.last_region = None
+
+    def _target_node(self):
+        if self.proxy is not None:
+            return self.proxy.get_target_node()
+        import risk_check
+        return str(risk_check.load_settings().get("targetNode") or "").strip()
+
+    def _resolve_region(self, progress):
+        """Locate the target node's exit after Clash routes through it."""
+        node = self._target_node()
+        if self.region_resolver is not None:
+            return self.region_resolver(node, progress)
+        import risk_check
+        import target_region
+        return target_region.resolve_for_switch(
+            node, risk_check._clash_mixed_port(), progress)
+
+    def _store(self):
+        if self.region_store is not None:
+            return self.region_store
+        import target_region
+        return target_region
 
     def apply(self, mode, progress=None):
         handle = win32util.create_mutex(APPLY_MUTEX_NAME)
@@ -373,6 +510,8 @@ class ClaudeGuardWorkflow:
         browser_session = self.browser.close_for_switch(progress)
         failure = None
         proxy_applied = False
+        previous_region = None
+        region_saved = False
         try:
             if proxy_snapshot is not None:
                 if mode == "usa":
@@ -382,10 +521,33 @@ class ClaudeGuardWorkflow:
                     _notify(progress, "正在恢复 Clash 规则模式、开启系统代理并关闭 TUN…")
                     self.proxy.apply_china(proxy_snapshot)
                 proxy_applied = True
-            _notify(progress, "正在保存时区与 Edge 网页语言…")
-            self.service.apply(mode)
+            profile = None
+            if mode == "usa":
+                from region_core import RegionProfile
+                _notify(progress, "正在经目标节点实测出口所在地区…")
+                region = self._resolve_region(progress)
+                profile = RegionProfile.for_region(region)
+                _notify(progress, "出口地区：{}，正在设置{}时区与{}网页语言…".format(
+                    region.describe(), region.place,
+                    self._store().language_label(region.languages)))
+                previous_region = self._store().applied_region()
+                self._store().save_applied_region(region)
+                region_saved = True
+                self.last_region = region
+            else:
+                _notify(progress, "正在保存时区与 Edge 网页语言…")
+            self.service.apply(mode, profile)
         except Exception as error:
             failure = error
+            if region_saved:
+                try:
+                    self._store().save_applied_region(
+                        previous_region
+                        if previous_region is not None
+                        and previous_region.source != "default" else None)
+                except Exception:
+                    pass
+                self.last_region = None
             if proxy_applied:
                 try:
                     self.proxy.restore(proxy_snapshot)

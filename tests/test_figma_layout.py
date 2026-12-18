@@ -17,6 +17,29 @@ import claude_tool
 from region_core import USA_TZ
 
 
+_SETTINGS_SANDBOX = []
+
+
+def setUpModule():
+    """Keep tests away from the real %LOCALAPPDATA%\\ClaudeGuard settings."""
+    import os
+    import tempfile
+    from unittest import mock
+    import risk_check
+    directory = tempfile.TemporaryDirectory(prefix="claudeguard-test-")
+    patcher = mock.patch.object(
+        risk_check, "SETTINGS_PATH",
+        os.path.join(directory.name, "settings.json"))
+    patcher.start()
+    _SETTINGS_SANDBOX[:] = [patcher, directory]
+
+
+def tearDownModule():
+    patcher, directory = _SETTINGS_SANDBOX
+    patcher.stop()
+    directory.cleanup()
+
+
 class FigmaLayoutTests(unittest.TestCase):
 
     @classmethod

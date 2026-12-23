@@ -112,8 +112,8 @@ class World:
         self.clash_mode = "rule"
         self.core_tun = False
         self.verge_tun = False
-        self.system_proxy = True
-        self.windows_proxy = True
+        self.system_proxy = False
+        self.windows_proxy = False
         self.global_now = "🇭🇰 香港 自动选择"
         self.node_types = {name: "Shadowsocks" for name in EXITS}
         self.node_types["DIRECT"] = "Direct"
@@ -592,7 +592,7 @@ class WalkthroughBase(unittest.TestCase):
         world = self.world
         self.assertEqual(world.clash_mode, "rule")
         self.assertFalse(world.core_tun or world.verge_tun)
-        self.assertTrue(world.system_proxy and world.windows_proxy)
+        self.assertFalse(world.system_proxy or world.windows_proxy)
         self.assertEqual(world.tz, "China Standard Time")
         self.assertEqual(world.user_policy, "zh-CN,zh")
         self.assertEqual(world.browser_langs, "zh-CN,zh")

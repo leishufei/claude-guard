@@ -1132,8 +1132,8 @@ class SettingsCard(QFrame):
         self.auto_china_checkbox.setAccessibleName("关闭 Claude 后自动切回中国模式")
         self.auto_china_checkbox.setToolTip(
             "勾选后，点击“安全关闭 Claude”或手动退出 Claude Desktop 时，"
-            "将自动恢复北京时间、简体中文与 Clash 规则模式。")
-        auto_hint = _label("恢复北京时间 · 简体中文 · 规则代理", "GuideBody")
+            "将自动恢复北京时间、简体中文并关闭 Clash 代理。")
+        auto_hint = _label("恢复北京时间 · 简体中文 · 关闭代理", "GuideBody")
         auto_hint.setWordWrap(False)
         auto_row = QHBoxLayout()
         auto_row.setContentsMargins(0, 0, 0, 0)
@@ -1983,7 +1983,7 @@ class MainWindow(QMainWindow):
         profiles.setContentsMargins(0, 0, 0, 0)
         profiles.setSpacing(12)
         self.china_card = ProfileCard(
-            "中国", "北京", "简体中文 · 规则代理",
+            "中国", "北京", "简体中文 · 关闭代理",
             icon_name="clock", region_key="china")
         self.usa_card = ProfileCard(
             "美国", "洛杉矶", "en-US · 全局 TUN 代理",
@@ -2108,7 +2108,7 @@ class MainWindow(QMainWindow):
             _repolish(self.apply_button, "SecondaryBtn")
             self.apply_button.setIcon(_icon("switch", PALETTE["icon_muted"], 14))
             self.apply_button.setToolTip(
-                "安全关闭 Claude，恢复北京时间、简体中文及 Clash 规则模式")
+                "安全关闭 Claude，恢复北京时间、简体中文并关闭 Clash 代理")
         else:
             region = self.target_region()
             self.apply_button.setText(f"切换{region.country}模式")

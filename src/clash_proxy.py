@@ -532,7 +532,7 @@ def parse_hotkey(text):
 
 
 def _find_hotkey_window():
-    expected, version = _installed_executable()
+    expected, _version = _installed_executable()
     sid = win32util.current_sid()
     session = win32util.current_session_id()
     found = []
@@ -550,9 +550,6 @@ def _find_hotkey_window():
     if len(found) != 1:
         raise RuntimeError(
             "未找到当前账户唯一的 Clash Verge 快捷键窗口，请先启动 Clash Verge。")
-    if version != "2.5.10":
-        raise RuntimeError(
-            "当前快捷键联动仅支持 Clash Verge 2.5.10，请更新环境工具后重试。")
     return found[0]
 
 
@@ -950,17 +947,19 @@ class ClashProxySwitch:
                 snapshot.tun_written = True
                 snapshot.client.set_tun(False)
                 _wait_tun(snapshot.api, False)
-            if not snapshot.system_proxy or not snapshot.windows_proxy:
+            current_state = snapshot.client.read()
+            if (snapshot.system_proxy or snapshot.windows_proxy
+                    or current_state.system_proxy or current_state.windows_proxy):
                 snapshot.system_proxy_written = True
-                snapshot.client.set_system_proxy(True)
+                snapshot.client.set_system_proxy(False)
             final = snapshot.client.read()
             final_mode, final_tun = _read_configs(snapshot.api)
             if (final_mode != "rule"
                     or final_tun
                     or final.tun
-                    or not final.system_proxy
-                    or not final.windows_proxy):
-                raise RuntimeError("Clash 规则模式或系统代理配置未生效。")
+                    or final.system_proxy
+                    or final.windows_proxy):
+                raise RuntimeError("Clash 代理关闭或规则模式配置未生效。")
         except Exception as error:
             try:
                 self.restore(snapshot)

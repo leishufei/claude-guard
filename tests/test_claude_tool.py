@@ -348,7 +348,7 @@ class SafeLaunchUiTests(unittest.TestCase):
                 self.app.processEvents()
 
         # Requirement 3 & 4: Profile labels and button dimensions
-        self.assertIn("规则代理", window.china_card._base_detail)
+        self.assertIn("关闭代理", window.china_card._base_detail)
         self.assertIn("全局 TUN 代理", window.usa_card._base_detail)
         buttons = (window.launch_button, window.kill_button, window.apply_button)
         self.assertLessEqual(max(button.width() for button in buttons)

@@ -15,7 +15,7 @@
 
 ## 核心功能
 
-- **一键环境切换**：在 **美国模式**（`Pacific Standard Time` + `en-US` + Clash `Global` / TUN）与 **中国模式**（`China Standard Time` + `zh-CN` + Clash `Rule` / 系统代理）间自动切换与回滚。
+- **一键环境切换**：在 **海外模式**（目标地区时区 + 对应语言 + Clash `Global` / TUN）与 **中国模式**（`China Standard Time` + `zh-CN` + 关闭 Clash 系统代理与 TUN / `Rule` 模式）间自动切换与回滚。
 - **启动前风险检测**：启动前自动核验出口 IP、信任评分、地区支持、IP 属性、安全标记、DNS 泄露、UDP（STUN）与设备时区/语言一致性；支持自动绑定基准 IP 或手动锁定固定 IPv4。
 - **本机网关与 WFP 隔离**：检测通过后建立专用 Loopback HTTP 网关，并通过原生 Windows Filtering Platform（WFP）限制已识别的 Claude 可执行路径仅经该网关出站，随后降权启动 Claude Desktop。
 - **运行期断流保护（Kill Switch）**：独立后台守护持续巡检本地环境与代理公网出口，检测到 IP 漂移、TUN 关闭、节点或时区变更时，立即关闭网关、终止进程树并启用防火墙出站阻断（`ClaudeGuard_Block`）。

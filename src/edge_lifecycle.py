@@ -503,7 +503,7 @@ class ClaudeGuardWorkflow:
             proxy_snapshot = self.proxy.prepare_usa()
         elif mode == "china" and self.proxy is not None:
             try:
-                _notify(progress, "正在检查 Clash 状态以恢复规则模式…")
+                _notify(progress, "正在检查 Clash 状态以关闭代理并切回规则模式…")
                 proxy_snapshot = self.proxy.prepare_china()
             except Exception:
                 proxy_snapshot = None
@@ -518,7 +518,7 @@ class ClaudeGuardWorkflow:
                     _notify(progress, "正在设置 Clash 全局目标节点、关闭系统代理并开启 TUN…")
                     self.proxy.apply_usa(proxy_snapshot)
                 else:
-                    _notify(progress, "正在恢复 Clash 规则模式、开启系统代理并关闭 TUN…")
+                    _notify(progress, "正在关闭 Clash 系统代理与 TUN 并切回规则模式…")
                     self.proxy.apply_china(proxy_snapshot)
                 proxy_applied = True
             profile = None

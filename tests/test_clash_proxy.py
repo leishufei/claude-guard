@@ -266,6 +266,107 @@ class ResponseTests(unittest.TestCase):
                 for absent in excluded:
                     self.assertNotIn(absent, message)
 
+    def test_apply_china_disables_tun_and_system_proxy_and_sets_rule_mode(self):
+        cases = [
+            ("from_usa_global_tun", "global", True, False, False),
+            ("from_rule_system_proxy_on", "rule", False, True, False),
+            ("tun_off_reenables_system_proxy", "global", True, False, True),
+        ]
+        for label, init_mode, init_tun, init_sys, tun_off_enables_sys in cases:
+            with self.subTest(label=label):
+                state = {
+                    "mode": init_mode,
+                    "core_tun": init_tun,
+                    "verge_tun": init_tun,
+                    "system_proxy": init_sys,
+                    "windows_proxy": init_sys,
+                    "calls": [],
+                }
+
+                class FakeApi:
+                    def request(self, method, path, body=None):
+                        if method == "GET" and path == "/configs":
+                            return {"mode": state["mode"], "tun": {"enable": state["core_tun"]}}
+                        if method == "PATCH" and path == "/configs":
+                            state["mode"] = body["mode"]
+                            state["calls"].append(("mode", body["mode"]))
+                            return {}
+                        if method == "GET" and path == "/proxies":
+                            return {"proxies": {"GLOBAL": {"now": "USNode"}}}
+                        return {}
+
+                class FakeClient:
+                    def read(self):
+                        return clash_proxy.VergeProxyState(
+                            system_proxy=state["system_proxy"],
+                            tun=state["verge_tun"],
+                            windows_proxy=state["windows_proxy"],
+                            windows_pac=False,
+                        )
+
+                    def validate(self):
+                        pass
+
+                    def set_tun(self, enabled):
+                        state["verge_tun"] = enabled
+                        state["core_tun"] = enabled
+                        if not enabled and tun_off_enables_sys:
+                            state["system_proxy"] = True
+                            state["windows_proxy"] = True
+                        state["calls"].append(("tun", enabled))
+
+                    def set_system_proxy(self, enabled):
+                        state["system_proxy"] = enabled
+                        state["windows_proxy"] = enabled
+                        state["calls"].append(("system_proxy", enabled))
+
+                switcher = clash_proxy.ClashProxySwitch(
+                    connect=lambda: FakeApi(),
+                    connect_client=lambda: FakeClient(),
+                    target_node="USNode",
+                )
+                snapshot = switcher.prepare_china()
+                switcher.apply_china(snapshot)
+                self.assertEqual(state["mode"], "rule")
+                self.assertFalse(state["core_tun"])
+                self.assertFalse(state["verge_tun"])
+                self.assertFalse(state["system_proxy"])
+                self.assertFalse(state["windows_proxy"])
+                self.assertNotIn(("system_proxy", True), state["calls"])
+
+    def test_find_hotkey_window_allows_any_version_when_required_components_exist(self):
+        exe = r"E:\Clash Verge\clash-verge.exe"
+        for version in ("2.5.10", "2.6.0", "3.1.0", ""):
+            with self.subTest(version=version):
+                with (
+                    unittest.mock.patch("clash_proxy._installed_executable", return_value=(exe, version)),
+                    unittest.mock.patch("clash_proxy.win32util.current_sid", return_value="S-1-5-21-1"),
+                    unittest.mock.patch("clash_proxy.win32util.current_session_id", return_value=1),
+                    unittest.mock.patch("clash_proxy.win32util.enum_top_level_windows", return_value=[(101, 2001)]),
+                    unittest.mock.patch("clash_proxy.win32util.window_class_name", return_value="global_hotkey_app"),
+                    unittest.mock.patch("clash_proxy.win32util.process_session_id", return_value=1),
+                    unittest.mock.patch("clash_proxy.win32util.process_sid", return_value="S-1-5-21-1"),
+                    unittest.mock.patch("clash_proxy.win32util.process_image_path", return_value=exe),
+                ):
+                    self.assertEqual(clash_proxy._find_hotkey_window(), 101)
+
+    def test_find_hotkey_window_requires_unique_matching_window(self):
+        exe = r"E:\Clash Verge\clash-verge.exe"
+        for windows in ([], [(101, 2001), (102, 2002)]):
+            with self.subTest(count=len(windows)):
+                with (
+                    unittest.mock.patch("clash_proxy._installed_executable", return_value=(exe, "2.6.0")),
+                    unittest.mock.patch("clash_proxy.win32util.current_sid", return_value="S-1-5-21-1"),
+                    unittest.mock.patch("clash_proxy.win32util.current_session_id", return_value=1),
+                    unittest.mock.patch("clash_proxy.win32util.enum_top_level_windows", return_value=windows),
+                    unittest.mock.patch("clash_proxy.win32util.window_class_name", return_value="global_hotkey_app"),
+                    unittest.mock.patch("clash_proxy.win32util.process_session_id", return_value=1),
+                    unittest.mock.patch("clash_proxy.win32util.process_sid", return_value="S-1-5-21-1"),
+                    unittest.mock.patch("clash_proxy.win32util.process_image_path", return_value=exe),
+                ):
+                    with self.assertRaises(RuntimeError):
+                        clash_proxy._find_hotkey_window()
+
 
 if __name__ == "__main__":
     unittest.main()

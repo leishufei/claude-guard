@@ -37,6 +37,7 @@ MAX_RESPONSE_BYTES = 1024 * 1024
 REQUEST_TIMEOUT = 10.0
 TOTAL_TIMEOUT = 50.0
 DNS_RESULT_ATTEMPTS = 4
+EXIT_READY_SECONDS = 8.0
 _USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/142.0.0.0 Safari/537.36 Edg/142.0.0.0"
@@ -46,6 +47,7 @@ DEFAULT_TARGET_NODE = ""
 SETTINGS_PATH = os.path.join(
     os.environ.get("LOCALAPPDATA", ""), "ClaudeGuard",
     "settings.json")
+_SETTINGS_LOCK = threading.RLock()
 RESTRICTED_COUNTRIES = {
     "CN", "HK", "MO", "RU", "KP", "IR", "SY", "CU", "BY", "VE"
 }
@@ -373,58 +375,108 @@ def fetch_trace_ip(client, url):
     return public_ipv4(match.group(1).strip()) if match else ""
 
 
+def wait_for_exit(proxy_port, timeout=None):
+    """Wait until Claude is reachable through a node that was just switched to.
+
+    Right after a switch the first requests can fail although the node works.
+    """
+    deadline = time.monotonic() + (
+        EXIT_READY_SECONDS if timeout is None else timeout)
+    while True:
+        client = HttpClient(total_timeout=4.0, proxy_port=proxy_port)
+        if fetch_trace_ip(client, CLAUDE_TRACE_URL):
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.5)
+
+
 def _normalize_mode(value):
     mode = str(value or "").strip().lower()
     return mode if mode in ("auto", "manual") else "auto"
 
 
-def load_settings(path=None):
-    path = path or SETTINGS_PATH
-    defaults = {
+def _complete_settings(value):
+    """Fill in missing settings and normalise the known ones."""
+    settings = {
         "staticIp": DEFAULT_STATIC_IP,
         "targetNode": DEFAULT_TARGET_NODE,
         "staticIpMode": "auto",
         "autoSwitchChinaOnClose": False,
+        **value,
     }
-    try:
-        with open(path, encoding="utf-8") as file:
-            value = json.load(file)
-        if isinstance(value, dict):
-            for key, entry in defaults.items():
-                value.setdefault(key, entry)
-            value["targetNode"] = str(value.get("targetNode") or "").strip()
-            value["staticIpMode"] = _normalize_mode(value.get("staticIpMode"))
-            value["autoSwitchChinaOnClose"] = bool(
-                value.get("autoSwitchChinaOnClose", False))
-            return value
-    except (OSError, ValueError):
-        pass
-    try:
-        directory = os.path.dirname(path)
-        if directory:
-            os.makedirs(directory, exist_ok=True)
-        with open(path, "w", encoding="utf-8") as file:
-            json.dump(defaults, file, ensure_ascii=False, indent=2)
-            file.write("\n")
-    except OSError:
-        pass
-    return defaults
+    settings["targetNode"] = str(settings["targetNode"] or "").strip()
+    settings["staticIpMode"] = _normalize_mode(settings["staticIpMode"])
+    settings["autoSwitchChinaOnClose"] = bool(
+        settings["autoSwitchChinaOnClose"])
+    return settings
 
 
-def save_settings(updates, path=None):
+def load_settings(path=None):
     path = path or SETTINGS_PATH
-    current = load_settings(path)
-    if isinstance(updates, dict):
-        current.update(updates)
-    current["staticIpMode"] = _normalize_mode(current.get("staticIpMode"))
-    current["autoSwitchChinaOnClose"] = bool(
-        current.get("autoSwitchChinaOnClose", False))
+    with _SETTINGS_LOCK:
+        try:
+            return _complete_settings(_read_settings(path))
+        except FileNotFoundError:
+            settings = _complete_settings({})
+            try:
+                _write_settings(path, settings)
+            except OSError:
+                pass
+            return settings
+        except (OSError, ValueError):
+            # Never replace a file that is there but cannot be read right now.
+            return _complete_settings({})
+
+
+def _retry_while_locked(action):
+    """Other programs (virus scanners, sync tools) lock files for moments."""
+    for attempt in range(5):
+        try:
+            return action()
+        except PermissionError:
+            if attempt == 4:
+                raise
+            time.sleep(0.03 * (attempt + 1))
+
+
+def _read_settings(path):
+    def read():
+        with open(path, encoding="utf-8") as file:
+            return json.load(file)
+
+    value = _retry_while_locked(read)
+    if not isinstance(value, dict):
+        raise ValueError("Settings are not a JSON object")
+    return value
+
+
+def _write_settings(path, value):
+    """Replace the file in one step, so nobody ever reads half of it."""
     directory = os.path.dirname(path)
     if directory:
         os.makedirs(directory, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as file:
-        json.dump(current, file, ensure_ascii=False, indent=2)
+    temporary = path + ".tmp"
+    with open(temporary, "w", encoding="utf-8") as file:
+        json.dump(value, file, ensure_ascii=False, indent=2)
         file.write("\n")
+        file.flush()
+        os.fsync(file.fileno())
+    _retry_while_locked(lambda: os.replace(temporary, path))
+
+
+def save_settings(updates, path=None):
+    """Merge ``updates`` into the file; raises OSError when that is impossible."""
+    path = path or SETTINGS_PATH
+    with _SETTINGS_LOCK:
+        try:
+            current = _read_settings(path)
+        except (FileNotFoundError, ValueError):
+            current = {}
+        if isinstance(updates, dict):
+            current.update(updates)
+        current = _complete_settings(current)
+        _write_settings(path, current)
     return current
 
 
@@ -953,6 +1005,12 @@ def read_windows_timezone():
         return None
 
 
+def is_only_a_hint(entry):
+    """An unanswered UDP probe is shown, but does not stop a launch."""
+    return (entry.get("name") == ITEM_NAMES[7]
+            and entry.get("status") == "unknown")
+
+
 def build_report(items):
     labels = {"pass": "通过", "risk": "风险", "unknown": "待确认"}
     has_risk = any(entry["status"] != "pass" for entry in items)
@@ -968,9 +1026,28 @@ def build_report(items):
     }
 
 
+class _ProgressCounter:
+    """Adds up finished checks across worker threads."""
+
+    def __init__(self, report):
+        self._report = report
+        self._lock = threading.Lock()
+        self._done = 0
+
+    def watch(self, future, checks):
+        if self._report is not None:
+            future.add_done_callback(lambda _future: self._add(checks))
+
+    def _add(self, checks):
+        with self._lock:
+            self._done += checks
+            self._report(self._done)
+
+
 def run_checks(client=None, settings=None, dns_probe=None, stun_probe=None,
                edge_state=None, local_offset=None, windows_timezone=None,
-               baseline_ip=None):
+               baseline_ip=None, progress=None):
+    """Run every check; ``progress(n)`` reports how many have their data."""
     created_pool = ProxyConnectionPool() if client is None else None
     client = client or HttpClient(
         proxy_port=_clash_mixed_port(), session_pool=created_pool)
@@ -981,6 +1058,7 @@ def run_checks(client=None, settings=None, dns_probe=None, stun_probe=None,
         china_expected, claude_expected = static_targets(settings)
         auto_error = ""
         if isinstance(client, HttpClient):
+            finished = _ProgressCounter(progress)
             with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
                 china_future = pool.submit(fetch_china_ip, client)
                 claude_future = pool.submit(
@@ -993,12 +1071,21 @@ def run_checks(client=None, settings=None, dns_probe=None, stun_probe=None,
                 early_dns_future = (
                     pool.submit(probe_dns, client, "")
                     if dns_probe is None else None)
+                finished.watch(china_future, 1)
+                finished.watch(claude_future, 1)
+                finished.watch(stun_future, 1)
+                if early_dns_future is not None:
+                    finished.watch(early_dns_future, 1)
                 claude_ip = claude_future.result()
                 if claude_ip:
                     risk_future = pool.submit(
                         fetch_json, client, SITE_URL + "/api/iprisk/" + claude_ip)
                     geo_future = pool.submit(
                         fetch_json, client, SITE_URL + "/api/geoip/" + claude_ip)
+                    # Score, IP type and abuse record come from one answer;
+                    # country and device match from the other.
+                    finished.watch(risk_future, 3)
+                    finished.watch(geo_future, 2)
                     risk = risk_future.result()
                     geography = geo_future.result()
                 else:

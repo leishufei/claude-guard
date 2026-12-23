@@ -698,7 +698,7 @@ def resolve_for_switch(node, proxy_port, progress=None, settings=None,
     if measured is not None:
         return measured
     if progress:
-        progress("未能实测出口地区，改为依据节点名称判断时区与语言…")
+        progress("按节点名称判断地区")
     guess = infer_from_node_name(node)
     if guess is not None:
         return guess

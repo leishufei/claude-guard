@@ -30,13 +30,21 @@ def setUpModule():
         risk_check, "SETTINGS_PATH",
         os.path.join(directory.name, "settings.json"))
     patcher.start()
-    _SETTINGS_SANDBOX[:] = [patcher, directory]
+    network = mock.patch.object(risk_check, "wait_for_exit", return_value=True)
+    network.start()
+    _SETTINGS_SANDBOX[:] = [patcher, network, directory]
 
 
 def tearDownModule():
-    patcher, directory = _SETTINGS_SANDBOX
+    patcher, network, directory = _SETTINGS_SANDBOX
     patcher.stop()
+    network.stop()
     directory.cleanup()
+
+
+PREPARING = "等待检测"
+CHECKING = "正在检测"
+INCOMPLETE = "没有检测完，需要重测"
 
 
 class RiskUiStateTests(unittest.TestCase):
@@ -80,30 +88,34 @@ class RiskUiStateTests(unittest.TestCase):
         self.card.set_checking()
         text = " ".join(label.text() for label in
                         self.card.findChildren(QLabel))
-        self.assertNotIn("尚未执行检测", text)
-        self.assertNotIn("最近检测：尚未检测", text)
-        self.assertIn("正在执行安全检测", text)
+        self.assertNotIn("还没有检测", text)
+        self.assertIn("正在检测", text)
 
     def test_recheck_identifies_previous_report_without_retimestamping(self):
         items = [{"name": name, "status": "pass", "detail": "OK"}
                  for name in risk_check.ITEM_NAMES]
         self.card.set_items(items)
-        checked = self.card.checked_label.text().split("：", 1)[1]
-        self.card.set_checking()
-        self.assertIn("上次报告", self.card.checked_label.text())
-        self.assertIn(checked, self.card.checked_label.text())
-        self.card.set_incomplete()
-        self.assertIn("非本次结果", self.card.checked_label.text())
+        checked = self.card._checked_at
+        self.assertFalse(self.card.is_stale())
+        self.assertEqual(self.card.strip.states(), ["pass"] * 9)
+        for pending in (self.card.set_checking, self.card.set_incomplete,
+                        self.card.set_outdated):
+            pending()
+            self.assertNotIn("通过", self.card.summary())
+            self.assertTrue(self.card.is_stale())
+            self.assertNotIn("pass", self.card.strip.states())
+            self.assertIn(checked, self.card.row.value_label.toolTip())
         self.assertEqual(self.card._items, items)
 
     def test_preparing_and_failed_first_attempt_do_not_claim_a_result(self):
         self.card.set_preparing()
-        self.assertEqual(self.card.summary_pill.text(), "准备中…")
-        self.assertIn("尚未开始", " ".join(label.text() for label in
-                                         self.card.findChildren(QLabel)))
+        self.assertEqual(self.card.summary(), PREPARING)
         self.card.set_incomplete()
-        self.assertEqual(self.card.summary_pill.text(), "检测未完成")
-        self.assertNotIn("最近检测", self.card.checked_label.text())
+        self.assertEqual(self.card.summary(), INCOMPLETE)
+        self.assertFalse(self.card.is_stale())
+        self.card.reset()
+        self.card.set_outdated()
+        self.assertEqual(self.card.summary(), "还没有检测")
 
     def _controller(self):
         window = claude_tool.MainWindow()
@@ -125,34 +137,34 @@ class RiskUiStateTests(unittest.TestCase):
             window, controller = self._controller()
             window.set_risk_items(items)
             controller.safe_launch_claude()
-            self.assertEqual(window.risk_card.summary_pill.text(), "准备中…")
+            self.assertEqual(window.risk_card.summary(), PREPARING)
             started = launch_type.return_value.checking_started.connect.call_args[0][0]
             started()
-            self.assertEqual(window.risk_card.summary_pill.text(), "检测中…")
+            self.assertEqual(window.risk_card.summary(), CHECKING)
             controller._on_progress("Checking")
-            self.assertEqual(window.status_detail.text(), "Checking")
+            self.assertEqual(window.tip.text(), "Checking")
             controller._on_safe_launch_failed(RuntimeError("Stopped"), None)
             self.assertEqual(window.risk_card._items, items)
-            self.assertIn("非本次结果", window.risk_card.checked_label.text())
+            self.assertTrue(window.risk_card.is_stale())
             controller.manual_recheck()
-            self.assertEqual(window.risk_card.summary_pill.text(), "检测中…")
+            self.assertEqual(window.risk_card.summary(), CHECKING)
             controller._on_risk_failed(RuntimeError("Cancelled"))
-            self.assertEqual(window.risk_card.summary_pill.text(), "检测未完成")
+            self.assertEqual(window.risk_card.summary(), INCOMPLETE)
             self.assertEqual(window.risk_card._items, items)
             controller._apply("usa")
-            self.assertEqual(window.risk_card.summary_pill.text(), "准备中…")
+            self.assertEqual(window.risk_card.summary(), PREPARING)
             controller._on_apply_failed(RuntimeError("Stopped"))
-            self.assertEqual(window.risk_card.summary_pill.text(), "检测未完成")
+            self.assertEqual(window.risk_card.summary(), INCOMPLETE)
             controller._apply("usa")
             controller._on_apply_done("usa", False)
-            self.assertEqual(window.risk_card.summary_pill.text(), "检测中…")
+            self.assertEqual(window.risk_card.summary(), CHECKING)
             report = risk_check.build_report(items)
             controller._on_risk_done(report)
-            self.assertEqual(window.risk_card.summary_pill.text(), "9/9 安全通过")
-            self.assertNotIn("非本次", window.risk_card.checked_label.text())
+            self.assertIn("9 项全部通过", window.risk_card.summary())
+            self.assertFalse(window.risk_card.is_stale())
             report["items"][0]["status"] = "risk"
             controller._on_safe_launch_failed(RuntimeError("Blocked"), report)
-            self.assertIn("发现 1 项异常", window.risk_card.summary_pill.text())
+            self.assertIn("1 项有风险", window.risk_card.summary())
 
     def test_safe_launch_notifies_only_when_checks_really_start(self):
         service = Mock()
@@ -171,6 +183,8 @@ class RiskUiStateTests(unittest.TestCase):
         with patch("protected_session.start"), patch("protected_session.stop"), patch(
                 "claude_tool.risk_check._clash_mixed_port", return_value=7890), patch(
                 "claude_tool.claude_desktop.close_claude_desktop"), patch(
+                "claude_tool.claude_desktop.find_all_claude_binaries",
+                return_value=[r"C:\Claude\Claude.exe"]), patch(
                 "claude_tool.risk_check.run_checks",
                 side_effect=lambda **kwargs: events.append("run") or {}), patch(
                 "claude_tool.claude_desktop.validate_prelaunch_report",
@@ -224,10 +238,11 @@ class RiskUiStateTests(unittest.TestCase):
         window, controller = self._controller()
         controller.service.read.return_value.timezone_id = "Tokyo Standard Time"
         controller.read_state()
-        self.assertEqual(window.china_card.property("active"), "false")
-        self.assertEqual(window.usa_card.property("active"), "false")
+        self.assertFalse(window.china_card.is_active())
+        self.assertFalse(window.usa_card.is_active())
         self.assertEqual(controller.target_mode, "usa")
-        self.assertEqual(window.china_card.badge.text(), "当前")
+        self.assertEqual(window.china_card.action_label.text(), "切换")
+        self.assertEqual(window.usa_card.action_label.text(), "切换")
 
     def test_launch_and_close_do_not_leave_permanent_running_tray_text(self):
         window, controller = self._controller()
@@ -235,10 +250,11 @@ class RiskUiStateTests(unittest.TestCase):
             {"name": name, "status": "pass", "detail": "OK"}
             for name in risk_check.ITEM_NAMES])
         controller._on_safe_launch_done(report)
-        self.assertIn("已发送", window.status_title.text())
+        self.assertEqual(window.tip.text(), "等待 Claude 打开")
+        self.assertEqual(controller._explicit_status_kind, "launch_sent")
         self.assertIsNone(controller.risk_status)
         self.assertIn("已关闭", controller.tray_status)
-        self.assertIn("未确认", window.firewall_badge.text())
+        self.assertEqual(window.process_card.row.text(), "无")
         controller.risk_status = "Claude 安全运行中"
         controller._on_close_claude_done()
         self.assertIsNone(controller.risk_status)
@@ -251,10 +267,10 @@ class RiskUiStateTests(unittest.TestCase):
         with patch("claude_tool.claude_desktop.cut_off_claude_traffic"):
             controller._trigger_emergency_cutoff("Changed")
         self.assertIsNone(controller.risk_status)
-        self.assertIn("2 进程", window.claude_card.process_pill.text())
-        self.assertIn("未确认", window.firewall_badge.text())
+        self.assertEqual(window.process_card.row.text(), "还有 2 个没有结束")
+        self.assertEqual(window.claude_card.state_title.text(),
+                         "没能确认 Claude 已断网")
         self.assertIn("紧急保护", controller.tray_status)
-        self.assertIn("已尝试", window.status_detail.text())
 
     def test_running_claude_transitions_launch_banner_and_resets_on_exit(self):
         window, controller = self._controller()
@@ -265,19 +281,27 @@ class RiskUiStateTests(unittest.TestCase):
         self.processes.return_value = [SimpleNamespace(pid=101)]
         with patch("protected_session.active_port", return_value=18080):
             controller._on_safe_launch_done(report)
-        self.assertIn("受控运行", window.status_title.text())
-        self.assertIn("WFP 代理隔离中", window.firewall_badge.text())
+        self.assertEqual(window.claude_card.state_title.text(),
+                         "Claude 正在运行")
+        self.assertEqual(window.tip.text(), "Claude 已启动")
+        self.assertFalse(window.tip.is_busy())
+        self.assertIsNone(window.claude_card.message())
+        self.assertEqual(window.process_card.row.text(), "1 个")
+        self.assertEqual(window.exit_row.text(), "93.184.216.34")
         self.assertEqual(controller.monitor.baseline_ip, "93.184.216.34")
 
         self.processes.return_value = []
         with patch("protected_session.stop") as stop_session:
             controller._refresh_claude_status()
         stop_session.assert_called_once()
-        self.assertFalse(window.status_panel.isVisible())
+        self.assertIsNone(window.claude_card.message())
         self.assertEqual(controller.monitor.baseline_ip, "")
-        self.assertEqual(window.endpoint_pill.text(), "未指定节点 · 自动识别")
+        self.assertEqual(window.claude_card.state_title.text(),
+                         "Claude 没有运行")
+        self.assertEqual(window.node_row.text(), "还没有选择")
+        self.assertEqual(window.exit_row.text(), "自动识别")
 
-    def test_unknown_only_recheck_is_not_red_error_and_mismatch_not_bound(self):
+    def test_finished_check_reports_in_its_row_and_mismatch_is_not_bound(self):
         window, controller = self._controller()
         items = [
             {"name": name, "status": "pass", "detail": "OK"}
@@ -288,42 +312,48 @@ class RiskUiStateTests(unittest.TestCase):
         report = risk_check.build_report(items)
         controller._on_risk_done(report)
         self.assertEqual(controller.monitor.baseline_ip, "")
-        self.assertEqual(window.status_panel.property("error"), "true")
+        self.assertTrue(window.risk_card.summary().startswith("1 项有风险"))
+        self.assertEqual(window.tip.text(), "检测完成，2 项没有通过")
+        self.assertIsNone(window.claude_card.message())
 
         items[1] = {"name": risk_check.ITEM_NAMES[1], "status": "pass",
                     "detail": "5.6.7.8"}
         report_unknown = risk_check.build_report(items)
         controller._on_risk_done(report_unknown)
-        self.assertEqual(window.status_panel.property("error"), "false")
+        self.assertTrue(window.risk_card.summary().startswith("1 项待确认"))
+        self.assertIsNone(window.claude_card.message())
         self.assertEqual(controller.monitor.baseline_ip, "5.6.7.8")
 
-    def test_china_switch_clears_whitelist_display_and_runtime_details_show_wfp(self):
+    def test_china_switch_clears_exit_ip_and_process_details_list_each_process(self):
         window, controller = self._controller()
         controller.monitor.set_baseline_ip("93.184.216.34")
         window.set_endpoint(risk_check.load_settings(), "93.184.216.34")
-        self.assertIn("93.184.216.34", window.footer_endpoint.text())
+        self.assertIn("93.184.216.34", window.exit_row.text())
         controller._on_apply_done("china", False)
-        self.assertNotIn("93.184.216.34", window.footer_endpoint.text())
+        self.assertNotIn("93.184.216.34", window.exit_row.text())
 
-        window.claude_card.set_runtime_details({
+        card = window.process_card
+        details = {
             "processes": [{"pid": 77, "name": "claude.exe", "role": "主进程",
                            "memory_mb": 128.0}],
             "service_running": True,
             "firewall_blocked": False,
-        }, active_ip="93.184.216.34", wfp_isolated=True)
-        meta = window.claude_card.proc_meta_label.text()
-        self.assertIn("WFP 代理隔离中", meta)
-        self.assertIn("Cowork 服务运行中", meta)
-        labels = [lbl.text() for lbl in window.claude_card.process_panel.findChildren(QLabel)]
-        self.assertTrue(any("128 MB" in text for text in labels))
-        self.assertTrue(any("WFP 网关隔离 → 93.184.216.34" in text for text in labels))
+        }
+        card.set_details(details, wfp_isolated=True)
+        self.assertEqual(card.meta_label.text(), "只能通过代理联网，Cowork 服务还在运行")
+        labels = [label.text() for label in card.panel.findChildren(QLabel)]
+        for text in ("claude.exe", "主进程", "128 MB", "PID 77"):
+            self.assertIn(text, labels)
+        card.set_details(details, wfp_isolated=False)
+        self.assertIn("没有查到联网限制", card.meta_label.text())
 
-    def test_background_cutoff_updates_controls_and_drift_label(self):
+    def test_background_cutoff_updates_headline_and_controls(self):
         window, controller = self._controller()
         gen = object()
         controller._launch_generation = gen
         controller._on_background_cutoff(gen, "Clash TUN 内核已关闭", None)
-        self.assertEqual(window.usa_card.drift_tag.text(), "→ TUN 关闭")
+        self.assertEqual(window.reason_row.text_label.text(),
+                         "Clash 的 TUN 被关掉了")
         self.assertTrue(window.claude_card.quick_fix_btn.isVisibleTo(window.claude_card))
 
     def test_safe_launch_auto_fixes_edge_language_drift_and_tray_mirrors_running(self):
@@ -351,7 +381,7 @@ class RiskUiStateTests(unittest.TestCase):
         tray = claude_tool.TrayHost(window, controller)
         self.addCleanup(tray.tray.hide)
         self.addCleanup(tray.deleteLater)
-        window.claude_card.update_claude_state(True, 3, False, False, "守护中")
+        window.claude_card.update_claude_state(True, 3, False, False)
         tray.update_state()
         self.assertFalse(tray.launch_action.isEnabled())
         self.assertEqual(tray.launch_action.text(), "Claude 已运行")
@@ -370,13 +400,13 @@ class RiskUiStateTests(unittest.TestCase):
                 return False
 
         window, _controller = self._controller()
-        window.claude_card.set_processes_expanded(True)
+        window.process_card.set_expanded(True)
         window.risk_card.set_expanded(True)
 
         spy = TopLevelShowSpy()
         self.app.installEventFilter(spy)
         try:
-            window.claude_card.set_runtime_details({
+            window.process_card.set_details({
                 "processes": [
                     {"pid": 1001, "name": "claude.exe", "role": "主进程", "memory_mb": 228.0},
                     {"pid": 1002, "name": "claude.exe", "role": "工作子进程", "memory_mb": 145.0},
@@ -384,8 +414,8 @@ class RiskUiStateTests(unittest.TestCase):
                 ],
                 "service_running": True,
                 "firewall_blocked": False,
-            }, active_ip="192.6.82.171", wfp_isolated=True)
-            window.claude_card.set_runtime_details({
+            }, wfp_isolated=True)
+            window.process_card.set_details({
                 "processes": [],
                 "service_running": False,
                 "firewall_blocked": True,
@@ -394,7 +424,7 @@ class RiskUiStateTests(unittest.TestCase):
             window.risk_card.set_items([
                 {"name": "出口 IP", "status": "pass", "detail": "美国"},
                 {"name": "系统时区", "status": "risk", "detail": "不匹配"},
-            ], auto_expand_on_risk=False)
+            ])
             window.risk_card.reset()
             self.app.processEvents()
         finally:

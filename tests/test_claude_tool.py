@@ -82,25 +82,29 @@ class SafeLaunchUiTests(unittest.TestCase):
         self.addCleanup(window.deleteLater)
         card = window.claude_card
 
-        card.update_claude_state(True, 4, False, False, "守护中")
-        self.assertEqual(window.launch_button.text(), "Claude 已运行")
+        card.update_claude_state(True, 4, False, False)
+        self.assertFalse(window.launch_button.isVisibleTo(card))
+        self.assertTrue(window.kill_button.isVisibleTo(card))
         self.assertFalse(window.launch_button.isEnabled())
         window.set_apply_enabled(False)
-        card.update_claude_state(False, 0, True, False, "操作中")
-        self.assertEqual(window.launch_button.text(), "安全启动 Claude")
+        card.update_claude_state(False, 0, True, False)
+        self.assertTrue(window.launch_button.isVisibleTo(card))
+        self.assertFalse(window.kill_button.isVisibleTo(card))
         self.assertFalse(window.launch_button.isEnabled())
         self.assertFalse(window.kill_button.isEnabled())
-        self.assertFalse(window.apply_button.isEnabled())
+        self.assertFalse(window.china_card.isEnabled())
+        self.assertFalse(window.usa_card.isEnabled())
         window.set_apply_enabled(True)
         self.assertTrue(window.launch_button.isEnabled())
 
         window.set_apply_enabled(False)
-        card.update_claude_state(True, 3, False, False, "守护中")
+        card.update_claude_state(True, 3, False, False)
         self.assertFalse(window.launch_button.isEnabled())
         window.set_apply_enabled(True)
         self.assertFalse(window.launch_button.isEnabled())
         self.assertTrue(window.kill_button.isEnabled())
-        self.assertTrue(window.apply_button.isEnabled())
+        self.assertTrue(window.china_card.isEnabled())
+        self.assertTrue(window.usa_card.isEnabled())
 
     def _profile_switch_window(self, timezone_id=USA_TZ):
         window = claude_tool.MainWindow()
@@ -205,33 +209,40 @@ class SafeLaunchUiTests(unittest.TestCase):
                     switch_mode.assert_called_once_with(mode)
                     switch_mode.reset_mock()
 
-    def test_cutoff_pill_preserves_reported_process_count(self):
-        card = claude_tool.ClaudeControlCard()
-        self.addCleanup(card.deleteLater)
-        card.update_claude_state(False, 2, True, True, "正在确认进程")
-        self.assertIn("2 进程", card.process_pill.text())
+    def test_cutoff_reports_processes_that_are_still_alive(self):
+        window = claude_tool.MainWindow()
+        self.addCleanup(window.deleteLater)
+        window.set_claude_state(True, 2, True, True, "时区变了")
+        self.assertEqual(window.process_card.row.text(), "还有 2 个没有结束")
+        self.assertEqual(window.reason_row.text_label.text(), "时区变了")
+        self.assertFalse(window.kill_button.isHidden())
 
-    def test_report_time_tracks_completed_results_and_risk_expands(self):
+    def test_report_time_tracks_completed_results_and_risks_stay_visible(self):
         card = claude_tool.RiskCard()
         self.addCleanup(card.deleteLater)
         self.assertFalse(card._expanded)
-        self.assertEqual(card.checked_label.text(), "最近检测：尚未检测")
+        self.assertEqual(card.summary(), "还没有检测")
         completed = datetime(2026, 11, 15, 10, 20, 30, tzinfo=timezone.utc)
         with patch("claude_tool.datetime") as mock_datetime:
             mock_datetime.now.return_value = completed
             card.set_items(self._sample_report()["items"])
-        expected = completed.astimezone().strftime("%Y-%m-%d %H:%M:%S")
-        self.assertEqual(card.checked_label.text(), "最近检测：" + expected)
-        self.assertFalse(card._expanded)
+        expected = completed.astimezone().strftime("%m-%d %H:%M")
+        self.assertEqual(card.summary(), "9 项全部通过")
+        self.assertEqual(card.row.value_label.toolTip(), f"{expected} 检测")
+        self.assertFalse(card.issue_box.isVisibleTo(card))
         card.set_checking()
-        self.assertIn("上次报告（非本次结果）：" + expected,
-                      card.checked_label.text())
+        self.assertEqual(card.summary(), "正在检测")
+        self.assertTrue(card.is_stale())
+        self.assertIn(expected, card.row.value_label.toolTip())
         report = self._sample_report()
         report["items"][0]["status"] = "risk"
         card.set_items(report["items"])
-        self.assertTrue(card._expanded)
+        self.assertTrue(card.issue_box.isVisibleTo(card))
+        self.assertFalse(card.pass_box.isVisibleTo(card))
+        self.assertFalse(card.is_stale())
         card.reset()
-        self.assertEqual(card.checked_label.text(), "最近检测：尚未检测")
+        self.assertEqual(card.summary(), "还没有检测")
+        self.assertFalse(card.issue_box.isVisibleTo(card))
 
     def test_narrow_and_wide_layouts_keep_details_within_viewport(self):
         window = claude_tool.MainWindow()
@@ -243,9 +254,9 @@ class SafeLaunchUiTests(unittest.TestCase):
         report["items"][0]["detail"] = "出口环境与预期不一致，请检查目标节点后重新检测。" * 6
         for expanded in (False, True):
             if expanded:
-                window.settings_card.setVisible(True)
                 window.set_risk_items(report)
-                window.claude_card.set_processes_expanded(True)
+                window.process_card.set_expanded(True)
+                window.risk_card.set_expanded(True)
                 window.set_status("操作失败", "请检查配置并重试：" * 25, True)
             for width in (640, 660, 900):
                 with self.subTest(expanded=expanded, width=width):
@@ -260,21 +271,21 @@ class SafeLaunchUiTests(unittest.TestCase):
                         self.assertGreaterEqual(left, 0)
                         self.assertLessEqual(left + widget.width(), window.root.width())
                     if expanded:
-                        self.assertIs(window.status_panel.parent(), window.claude_card)
+                        reason = window.reason_row.text_label
+                        self.assertTrue(reason.isVisible())
                         self.assertGreaterEqual(
-                            window.status_detail.height(),
-                            window.status_detail.heightForWidth(
-                                window.status_detail.width()))
+                            reason.height(),
+                            reason.heightForWidth(reason.width()))
 
     def test_set_risk_items_accepts_report_dict_and_clears_checking(self):
         window = claude_tool.MainWindow()
         self.addCleanup(self._cleanup_window, window)
         window.risk_card.set_checking()
-        self.assertEqual(window.risk_card.summary_pill.text(), "检测中…")
+        self.assertEqual(window.risk_card.summary(), "正在检测")
 
         report = self._sample_report()
         window.set_risk_items(report)
-        self.assertEqual(window.risk_card.summary_pill.text(), "9/9 安全通过")
+        self.assertIn("9 项全部通过", window.risk_card.summary())
         self.assertEqual(len(window.risk_card._items), 9)
 
     @patch("claude_desktop.is_traffic_blocked", return_value=False)
@@ -294,66 +305,26 @@ class SafeLaunchUiTests(unittest.TestCase):
         self.addCleanup(controller.deleteLater)
 
         window.risk_card.set_checking()
-        self.assertEqual(window.risk_card.summary_pill.text(), "检测中…")
+        self.assertEqual(window.risk_card.summary(), "正在检测")
 
         report = self._sample_report("8.8.8.8")
         controller._on_safe_launch_risk_ready(report)
-        self.assertEqual(window.risk_card.summary_pill.text(), "9/9 安全通过")
+        self.assertIn("9 项全部通过", window.risk_card.summary())
 
         window.risk_card.set_checking()
         controller._on_safe_launch_done(report)
-        self.assertEqual(window.risk_card.summary_pill.text(), "9/9 安全通过")
+        self.assertIn("9 项全部通过", window.risk_card.summary())
         self.assertEqual(controller.monitor.baseline_ip, "8.8.8.8")
 
-    def test_settings_card_auto_vs_manual_and_click_open_combos(self):
+    def test_cards_explain_their_mode_and_header_buttons_match(self):
         window = claude_tool.MainWindow()
         self.addCleanup(self._cleanup_window, window)
-        card = window.settings_card
-        card.load_values(
-            {"targetNode": "NodeA", "staticIpMode": "auto", "staticIp": "8.8.8.8"},
-            ["NodeA", "US-Node"],
-        )
-
-        # Requirement 1 & 2f: Only two modes, clean names
-        modes = [card.mode_combo.itemData(i) for i in range(card.mode_combo.count())]
-        texts = [card.mode_combo.itemText(i) for i in range(card.mode_combo.count())]
-        self.assertEqual(modes, ["auto", "manual"])
-        self.assertEqual(texts, ["自动识别", "手动指定 IP"])
-        self.assertEqual(card.close_btn.text(), "收起")
-
-        # Requirement 2b: Both dropdowns are display-only (not editable/selectable)
-        self.assertFalse(card.node_combo.isEditable())
-        self.assertFalse(card.mode_combo.isEditable())
-
-        # Requirement 2g: auto disables manual IP input & button; manual restores IP
-        self.assertFalse(card.ip_input.isEnabled())
-        self.assertFalse(card.detect_ip_btn.isEnabled())
-
-        card.mode_combo.setCurrentIndex(1)
-        self.assertTrue(card.ip_input.isEnabled())
-        self.assertTrue(card.detect_ip_btn.isEnabled())
-        self.assertEqual(card.ip_input.text(), "8.8.8.8")
-
-        # Requirement 2c: clicking left side of combobox triggers dropdown popup
-        window.show()
-        card.setVisible(True)
-        self.app.processEvents()
-        for combo in (card.node_combo, card.mode_combo):
-            left_point = QPoint(12, combo.height() // 2)
-            with patch.object(combo, "showPopup", wraps=combo.showPopup) as spy:
-                QTest.mouseClick(combo, Qt.LeftButton, pos=left_point)
-                self.app.processEvents()
-                spy.assert_called_once()
-                combo.hidePopup()
-                self.app.processEvents()
-
-        # Requirement 3 & 4: Profile labels and button dimensions
-        self.assertIn("关闭代理", window.china_card._base_detail)
-        self.assertIn("全局 TUN 代理", window.usa_card._base_detail)
-        buttons = (window.launch_button, window.kill_button, window.apply_button)
-        self.assertLessEqual(max(button.width() for button in buttons)
-                             - min(button.width() for button in buttons), 1)
-        self.assertTrue(all(button.height() == 40 for button in buttons))
+        window.set_target_region(claude_tool.target_region.DEFAULT_REGION)
+        self.assertIn("关闭代理", window.china_card.toolTip())
+        self.assertIn("时区", window.usa_card.toolTip())
+        buttons = (window.launch_button, window.kill_button,
+                   window.quick_fix_btn)
+        self.assertEqual({button.height() for button in buttons}, {40})
 
     @patch("risk_check.resolve_node_ip", return_value="")
     @patch("risk_check.save_settings")
@@ -366,15 +337,21 @@ class SafeLaunchUiTests(unittest.TestCase):
         controller.timer.stop()
         self.addCleanup(controller.deleteLater)
         window.settings_card.setVisible(True)
+        # Preview only spares the real workflow here; preview never saves.
+        controller.preview = False
+        self.addCleanup(setattr, controller, "preview", True)
 
-        controller._save_settings({
-            "targetNode": "MissingNode",
-            "staticIpMode": "auto",
-            "staticIp": "8.8.8.8",
-        })
+        with patch("claude_tool.claude_desktop.list_claude_processes",
+                   return_value=[]):
+            controller._save_settings({
+                "targetNode": "MissingNode",
+                "staticIpMode": "auto",
+                "staticIp": "8.8.8.8",
+            })
         mock_resolve.assert_not_called()
         mock_save.assert_called_once()
-        self.assertIn("保存", window.status_title.text())
+        self.assertEqual(window.tip.text(), "设置已保存")
+        self.assertFalse(window.settings_card.isVisible())
 
     @patch(
         "risk_check.load_settings",
@@ -398,12 +375,9 @@ class SafeLaunchUiTests(unittest.TestCase):
         window.settings_card.ip_input.setText("1.2.3.4")
         controller._on_nodes_loaded(["NodeA", "NodeB"])
         self.assertEqual(window.settings_card.ip_input.text(), "1.2.3.4")
-        self.assertEqual(window.settings_card.mode_combo.currentData(), "manual")
+        self.assertEqual(window.settings_card.mode(), "manual")
         self.assertEqual(
-            [window.settings_card.node_combo.itemText(i)
-             for i in range(window.settings_card.node_combo.count())],
-            ["NodeA", "NodeB"],
-        )
+            window.settings_card.node_list.nodes(), ["NodeA", "NodeB"])
 
 
 if __name__ == "__main__":

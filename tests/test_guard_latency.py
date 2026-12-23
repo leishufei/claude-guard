@@ -49,10 +49,13 @@ class GuardDispatchTests(unittest.TestCase):
             window=Mock(), read_state=Mock(), emergency_cutoff=Mock(),
             background_failure=Mock(), _on_background_cutoff=Mock(),
             state_changed=Mock(), workflow=Mock(), service=Mock(), proxy=Mock(),
-            _on_progress=Mock(), _on_safe_launch_risk_ready=Mock(),
+            _show_claude_state=Mock(), _set_explicit_status=Mock(),
+            _on_progress=Mock(), _on_checked=Mock(),
+            _on_safe_launch_risk_ready=Mock(),
             _on_safe_launch_done=Mock(), _on_safe_launch_failed=Mock())
         for name in ("_on_ip_guard_result", "_trigger_emergency_cutoff",
-                     "safe_launch_claude"):
+                     "safe_launch_claude", "_show_cutoff", "_clear_cutoff",
+                     "_refuses_action", "_only_previewing"):
             setattr(self.controller, name, MethodType(
                 getattr(claude_tool.Controller, name), self.controller))
         desktop = claude_tool.claude_desktop

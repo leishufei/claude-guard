@@ -10,6 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QFont, QFontDatabase, QFontInfo, QFontMetrics
+from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 
 import claude_tool
@@ -80,37 +81,89 @@ class UxPolishTests(unittest.TestCase):
             with self.subTest(style=style):
                 self.assertEqual(QFontInfo(font).styleName(), style)
 
-    def test_busy_status_shows_spinner_until_a_final_status_arrives(self):
+    def test_busy_step_floats_below_until_a_result_arrives(self):
         window = self._window()
         window.show()
         self.app.processEvents()
-        card = window.claude_card
-        window.set_status("正在切换到美国模式", "正在准备浏览器会话与代理配置…",
-                          False, tone="busy")
+        card, tip = window.claude_card, window.tip
+        window.set_status("正在切换到洛杉矶", "准备中", False, tone="busy")
         self.app.processEvents()
-        self.assertEqual(window.status_panel.property("busy"), "true")
-        self.assertTrue(card.status_spinner.isVisibleTo(card))
-        self.assertTrue(card.status_spinner.is_spinning())
-        self.assertFalse(card.status_icon.isVisibleTo(card))
-        window.set_status("美国模式检测完成", "全部通过", False, tone="running")
-        self.app.processEvents()
-        self.assertEqual(window.status_panel.property("busy"), "false")
-        self.assertFalse(card.status_spinner.isVisibleTo(card))
-        self.assertFalse(card.status_spinner.is_spinning())
-        self.assertTrue(card.status_icon.isVisibleTo(card))
-        window.set_status("正在安全关闭", "…", False, tone="busy")
+        self.assertEqual(card.state_title.text(), "正在切换到洛杉矶")
+        self.assertEqual(tip.text(), "准备中")
+        self.assertTrue(tip.isVisible() and tip.is_busy())
+        self.assertFalse(window.reason_row.isVisible())
+        self.assertTrue(window.scroll.rect().contains(tip.geometry()))
+        # It floats in the free strip below the last row.
+        last = window.risk_card
+        self.assertGreater(
+            tip.y() + tip.SHADOW,
+            last.mapTo(window.scroll, last.rect().bottomLeft()).y())
+        # Background refreshes must not steal the headline from the task.
+        window.set_claude_state(True, 3, False, False)
+        self.assertEqual(card.state_title.text(), "正在切换到洛杉矶")
         window.hide_status()
-        self.assertFalse(card.status_spinner.is_spinning())
+        self.app.processEvents()
+        self.assertEqual(card.state_title.text(), "Claude 正在运行")
+        self.assertFalse(tip.isVisible())
+
+    def test_finished_tip_leaves_by_itself_and_ignores_refreshes(self):
+        window = self._window()
+        window.show()
+        window.tip.show_done("Claude 已启动。", 150)
+        self.assertEqual(window.tip.text(), "Claude 已启动")
+        self.assertFalse(window.tip.is_busy())
+        window.hide_status()
+        self.assertTrue(window.tip.isVisible())
+        QTest.qWait(300)
+        self.assertFalse(window.tip.isVisible())
+
+    def test_failure_stays_in_headline_and_reason_until_dismissed(self):
+        window = self._window()
+        controller = self._controller(window)
+        window.show()
+        controller._set_explicit_status(
+            "切换没有完成", "拒绝访问。请以管理员身份重试。", True)
+        self.app.processEvents()
+        title = window.claude_card.state_title
+        self.assertEqual(title.text(), "切换没有完成")
+        self.assertEqual(title.property("tone"), "danger")
+        self.assertEqual(window.reason_row.text_label.text(),
+                         "拒绝访问\n请以管理员身份重试")
+        controller._hide_stale_status()
+        self.assertEqual(title.text(), "切换没有完成")
+        window.reason_row.dismiss_button.click()
+        self.app.processEvents()
+        self.assertEqual(title.text(), "Claude 没有运行")
+        self.assertEqual(title.property("tone"), "normal")
+        self.assertFalse(window.reason_row.isVisible())
+
+    def test_reminder_keeps_the_normal_headline(self):
+        window = self._window()
+        window.set_status("已切到北京", "没有连上 Clash，请自己确认代理已关闭", False)
+        self.assertEqual(window.claude_card.state_title.text(),
+                         "Claude 没有运行")
+        self.assertEqual(window.reason_row.name_label.text(), "提醒")
+        self.assertIn("确认代理已关闭", window.reason_row.text_label.text())
+        self.assertTrue(
+            window.reason_row.dismiss_button.isVisibleTo(window.reason_row))
 
     def test_busy_controller_actions_use_busy_tone(self):
         window = self._window()
         controller = self._controller(window)
         with patch.object(controller, "_start_risk"):
             controller.manual_recheck()
-        self.assertEqual(window.status_panel.property("busy"), "true")
+        self.assertEqual(window.claude_card.state_title.text(), "正在检测")
+        self.assertTrue(window.tip.is_busy())
+        self.assertEqual(window.tip.text(), "检测中 1/9")
+        controller._on_checked(4)
+        self.assertEqual(window.tip.text(), "检测中 5/9")
+        self.assertEqual(window.risk_card.strip.states(),
+                         ["checked"] * 4 + ["waiting"] * 5)
+        controller._on_checked(9)
+        self.assertEqual(window.tip.text(), "检测中 9/9")
         controller.busy = False
 
-    def test_endpoint_pill_uses_available_width_and_keeps_full_name_in_tooltip(self):
+    def test_node_row_uses_available_width_and_keeps_full_name_in_tooltip(self):
         for width, ip in ((640, "104.28.1.2"), (700, ""), (900, "")):
             with self.subTest(width=width, ip=ip):
                 window = self._window()
@@ -118,38 +171,19 @@ class UxPolishTests(unittest.TestCase):
                 window.set_endpoint({"targetNode": LONG_NODE, "staticIpMode": "auto"}, ip)
                 window.show()
                 self.app.processEvents()
-                pill = window.endpoint_pill
-                metrics = QFontMetrics(pill.font())
-                node_part = pill.text().rsplit(" · ", 1)[0]
-                legacy = metrics.elidedText(LONG_NODE, Qt.ElideRight, 72)
-                self.assertGreaterEqual(len(node_part), len(legacy))
-                if width >= 700:
-                    self.assertGreater(metrics.horizontalAdvance(node_part), 72)
-                self.assertIn(LONG_NODE, pill.toolTip())
-                self.assertIn(LONG_NODE, window.footer_endpoint.toolTip())
-                bar = window.top_frame.rect()
-                self.assertTrue(bar.contains(pill.geometry()))
-                self.assertLess(pill.geometry().right(), window.settings_button.x())
-                self.assertGreaterEqual(pill.width(), pill.sizeHint().width() - 1)
-
-    def test_node_dropdown_is_wide_enough_for_long_names(self):
-        card = claude_tool.SettingsCard()
-        card.setStyleSheet(claude_tool.QSS)
-        self.addCleanup(card.deleteLater)
-        card.load_values({"targetNode": LONG_NODE, "staticIpMode": "auto"},
-                         ["HK 01", LONG_NODE])
-        card.resize(640, card.sizeHint().height())
-        card.show()
-        self.app.processEvents()
-        self.assertIn(LONG_NODE, card.node_combo.toolTip())
-        card.node_combo.showPopup()
-        self.app.processEvents()
-        view = card.node_combo.view()
-        widest = view.fontMetrics().horizontalAdvance(LONG_NODE)
-        self.assertGreaterEqual(view.minimumWidth(),
-                                min(widest, card.node_combo.screen()
-                                    .availableGeometry().width() - 48))
-        card.node_combo.hidePopup()
+                row = window.node_row
+                label = row.value_label
+                self.assertEqual(row.text(), LONG_NODE)
+                shown = QFontMetrics(label.font()).elidedText(
+                    LONG_NODE, Qt.ElideRight, label.width())
+                self.assertGreater(len(shown), len(LONG_NODE) * 2 // 3)
+                if shown != LONG_NODE:
+                    self.assertIn(LONG_NODE, label.toolTip())
+                self.assertTrue(row.rect().contains(label.geometry()))
+                button = window.settings_button
+                self.assertLess(
+                    label.mapTo(row, label.rect().topRight()).x(),
+                    button.mapTo(row, button.rect().topLeft()).x())
 
     def test_switch_to_china_asks_before_closing_running_claude(self):
         window = self._window()
@@ -160,8 +194,7 @@ class UxPolishTests(unittest.TestCase):
         with patch.object(controller, "switch_mode") as switch_mode:
             with patch.object(window, "confirm", return_value=False) as confirm:
                 window.china_card.clicked.emit()
-                window.apply_button.click()
-            self.assertEqual(confirm.call_count, 2)
+            self.assertEqual(confirm.call_count, 1)
             switch_mode.assert_not_called()
             with patch.object(window, "confirm", return_value=True):
                 window.china_card.clicked.emit()
@@ -275,15 +308,139 @@ class UxPolishTests(unittest.TestCase):
             "autoSwitchChinaOnClose": False,
         }, ["NodeA"])
         self.assertFalse(card.auto_china_checkbox.isChecked())
-        self.assertFalse(card.unsaved_badge.isVisible())
+        self.assertFalse(card.save_btn.isEnabled())
         saved = []
         card.saved.connect(saved.append)
         card.auto_china_checkbox.click()
         self.assertTrue(card.auto_china_checkbox.isChecked())
-        self.assertTrue(card.unsaved_badge.isVisibleTo(card))
+        self.assertTrue(card.save_btn.isEnabled())
         card.save_btn.click()
         self.assertEqual(len(saved), 1)
         self.assertTrue(saved[0]["autoSwitchChinaOnClose"])
+
+    def test_preview_needs_no_admin_rights_and_leaves_running_copy_alone(self):
+        shown = []
+
+        def show_and_quit():
+            shown.extend(widget for widget in self.app.topLevelWidgets()
+                         if isinstance(widget, claude_tool.MainWindow)
+                         and widget.isVisible())
+            return 0
+
+        service = Mock()
+        service.read.return_value = SimpleNamespace(timezone_id=USA_TZ)
+        app = Mock(wraps=self.app)
+        app.exec.side_effect = show_and_quit
+        with patch.object(claude_tool, "_create_application", return_value=app), \
+                patch.object(claude_tool, "_set_dpi_awareness"), \
+                patch.object(claude_tool, "RegionService", return_value=service), \
+                patch("claude_tool.win32util.is_admin", return_value=False), \
+                patch("claude_tool.win32util.run_elevated") as elevate, \
+                patch("claude_tool.win32util.create_mutex") as mutex, \
+                patch("claude_tool.win32util.notify_existing_instance") as notify, \
+                patch("claude_tool.write_error", side_effect=AssertionError):
+            self.addCleanup(self.app.setQuitOnLastWindowClosed, False)
+            self.assertEqual(claude_tool.main(["--preview"]), 0)
+        elevate.assert_not_called()
+        mutex.assert_not_called()
+        notify.assert_not_called()
+        self.assertEqual(len(shown), 1)
+        window = shown[0]
+        self.assertTrue(window.launch_button.isEnabled())
+        with patch.object(claude_tool, "SafeLaunchTask") as task:
+            window.launch_button.click()
+        task.assert_not_called()
+        self.assertEqual(window.tip.text(), "这是预览，不会真的执行")
+        window.settings_button.click()
+        self.assertGreater(window.settings_card.node_list.count(), 8)
+
+    def test_preview_does_not_write_settings(self):
+        window = self._window()
+        controller = self._controller(window)
+        controller.preview = True
+        with patch("claude_tool.risk_check.save_settings") as save:
+            controller._save_settings({
+                "targetNode": "NodeB", "staticIpMode": "auto", "staticIp": "",
+                "autoSwitchChinaOnClose": False})
+        save.assert_not_called()
+        self.assertEqual(window.tip.text(), "这是预览，没有真的保存")
+
+    def test_chosen_window_height_stays(self):
+        window = self._window()
+        window.show()
+        self.app.processEvents()
+        compact = window.height()
+        window.resize(window.width(), compact + 150)
+        window.set_claude_state(False, 0, False, False)
+        self.app.processEvents()
+        self.assertEqual(window.height(), compact + 150)
+        window.set_status("切换没有完成", "Clash 没有回应", True)
+        self.app.processEvents()
+        self.assertEqual(window.height(), compact + 150)
+        window.toggle_settings()
+        self.app.processEvents()
+        window.settings_card.close_btn.click()
+        self.app.processEvents()
+        self.assertEqual(window.height(), compact + 150)
+        window.hide_status()
+        window.resize(window.width(), compact)
+        window.toggle_settings()
+        window.settings_card.close_btn.click()
+        self.app.processEvents()
+        self.assertEqual(window.height(), compact)
+
+    def test_growing_window_stays_on_the_screen(self):
+        window = self._window()
+        window.show()
+        self.app.processEvents()
+        area = window.screen().availableGeometry()
+        window.move(40, area.bottom() - window.height() + 1)
+        self.app.processEvents()
+        window.toggle_settings()
+        self.app.processEvents()
+        self.assertGreaterEqual(
+            window.height(), claude_tool.SettingsCard.MINIMUM_HEIGHT)
+        self.assertLessEqual(window.frameGeometry().bottom(), area.bottom())
+        self.assertEqual(window.frameGeometry().left(), 40)
+
+    def test_unsaved_settings_need_a_second_close(self):
+        window = self._window()
+        window.show()
+        window.toggle_settings()
+        card = window.settings_card
+        for close in (card.close_btn.click,
+                      lambda: QTest.mouseClick(card, Qt.LeftButton)):
+            if not card.isVisible():
+                window.toggle_settings()
+            card.auto_china_checkbox.click()
+            close()
+            self.assertTrue(card.isVisible())
+            self.assertIn("还没有保存", card.error_label.text())
+            # Editing on starts over: the next close asks again.
+            card.set_mode("manual")
+            self.assertTrue(card.error_label.isHidden())
+            close()
+            self.assertTrue(card.isVisible())
+            close()
+            self.assertFalse(card.isVisible())
+            card.load_values({"targetNode": LONG_NODE})
+        window.toggle_settings()
+        card.close_btn.click()
+        self.assertFalse(card.isVisible())
+
+    def test_restoring_a_maximised_window_fits_the_content_again(self):
+        window = self._window()
+        window.show()
+        self.app.processEvents()
+        compact = window.height()
+        window.set_status("切换没有完成", "Clash 没有回应", True)
+        self.app.processEvents()
+        window.showMaximized()
+        self.app.processEvents()
+        window.hide_status()
+        window.showNormal()
+        QTest.qWait(150)
+        self.assertEqual(window.height(), compact)
 
 
 if __name__ == "__main__":

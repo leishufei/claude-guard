@@ -1,6 +1,7 @@
 """Claude Desktop lifecycle, firewall traffic cut-off, and environment guard."""
 
 import ctypes
+import ntpath
 import os
 import queue
 import subprocess
@@ -8,6 +9,7 @@ import threading
 import time
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
+from pathlib import Path
 
 import psutil
 
@@ -21,6 +23,7 @@ FIREWALL_RULE_PREFIX = "ClaudeGuard_Block"
 COWORK_SERVICE_NAME = "CoworkVMService"
 _FIREWALL_LOCK = threading.RLock()
 _EMERGENCY_CUTOFF = threading.Event()
+_isolated_binaries = ()
 
 CLAUDE_EXE_NAMES = {
     "claude.exe",
@@ -35,6 +38,8 @@ CLAUDE_EXE_NAMES = {
 
 WM_MOUSEMOVE = 0x0200
 ERROR_PACKAGE_UPDATING = 15616
+# File, path or working directory not found: an update removed the old folder.
+ERRORS_PACKAGE_MOVED = (2, 3, 267)
 
 
 @dataclass
@@ -212,6 +217,8 @@ def find_all_claude_binaries():
     for sub in (
         os.path.join(local_app_data, "AnthropicClaude", "claude.exe"),
         os.path.join(local_app_data, "Programs", "Claude", "Claude.exe"),
+        # The classic installer keeps the real program in a version folder.
+        *sorted(Path(local_app_data, "AnthropicClaude").glob("app-*/*.exe")),
     ):
         if os.path.isfile(sub):
             abspath = os.path.abspath(sub)
@@ -408,7 +415,7 @@ def close_claude_desktop(graceful=True, block_network=True, progress=None):
         graceful = False
     if progress:
         try:
-            progress("正在关闭 Claude Desktop 进程与后台服务…")
+            progress("结束 Claude 进程")
         except Exception:
             pass
 
@@ -594,6 +601,10 @@ def inspect_claude_runtime(processes=None):
     }
 
 
+class ChecksFailedError(RuntimeError):
+    """The safety report does not allow a launch."""
+
+
 def validate_prelaunch_report(report):
     """Validate that pre-launch checks passed (IP, region, timezone/language)."""
     if (not isinstance(report, dict)
@@ -604,8 +615,7 @@ def validate_prelaunch_report(report):
     failed = []
     stun_pending = False
     for entry in report["items"]:
-        if (entry.get("name") == risk_check.ITEM_NAMES[7]
-                and entry.get("status") == "unknown"):
+        if risk_check.is_only_a_hint(entry):
             stun_pending = True
             continue
         if entry.get("status") != "pass":
@@ -633,6 +643,24 @@ def begin_safe_launch():
 def _is_package_updating_error(error):
     return (getattr(error, "errno", None) == ERROR_PACKAGE_UPDATING
             or getattr(error, "winerror", None) == ERROR_PACKAGE_UPDATING)
+
+
+def _is_package_moved_error(error):
+    return (getattr(error, "errno", None) in ERRORS_PACKAGE_MOVED
+            or getattr(error, "winerror", None) in ERRORS_PACKAGE_MOVED)
+
+
+def _wait_for_registered_claude(timeout=10.0):
+    """Give Windows a moment to finish registering an updated package."""
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            find_claude_launch_target()
+            return
+        except (OSError, RuntimeError):
+            if time.monotonic() >= deadline:
+                raise
+            time.sleep(0.5)
 
 
 def _finish_servicing_claude_package():
@@ -671,47 +699,94 @@ def _finish_servicing_claude_package():
     return result.returncode == 0
 
 
-def launch_claude_desktop(binaries=None):
-    """Unblock firewall and launch Claude Desktop at standard user integrity."""
+def _start_isolated(binaries=None, unblock=False):
+    """Isolate the installed binaries, then start Claude."""
+    global _isolated_binaries
     executable, working_dir = find_claude_launch_target()
     with _FIREWALL_LOCK:
         if _EMERGENCY_CUTOFF.is_set():
             raise RuntimeError("紧急保护已锁存，请重新发起安全启动。")
         import protected_session
         proxy_port = protected_session.active_port()
-        resolved_binaries = (find_all_claude_binaries()
-                             if binaries is None else binaries)
-        network_isolation.ensure_proxy_isolation(resolved_binaries, proxy_port)
-        if not allow_claude_traffic():
+        if binaries is None:
+            binaries = find_all_claude_binaries()
+        network_isolation.ensure_proxy_isolation(binaries, proxy_port)
+        _isolated_binaries = tuple(binaries)
+        if unblock and not allow_claude_traffic():
             raise RuntimeError("无法安全解除 Claude 防火墙封锁，已取消启动。")
         if _EMERGENCY_CUTOFF.is_set():
             raise RuntimeError("启动期间触发紧急保护，已取消启动。")
+        win32util.start_process_with_explorer_token(
+            executable, network_isolation.build_launch_args(proxy_port),
+            working_dir)
+
+
+def runs_outside_isolation():
+    """Whether Claude runs from files the last launch did not isolate.
+
+    That is the case after Claude updated and restarted itself.
+    """
+    if not _isolated_binaries:
+        return False
+    # Processes report the real path even when the install folder is a link.
+    isolated = {ntpath.normcase(known) for path in _isolated_binaries
+                for known in (path, os.path.realpath(path))}
+    for process in list_claude_processes(include_children=False):
         try:
-            win32util.start_process_with_explorer_token(
-                executable, network_isolation.build_launch_args(proxy_port),
-                working_dir)
-        except OSError as error:
-            if not _is_package_updating_error(error):
-                raise
+            path = win32util.process_image_path(process.pid)
+        except OSError:
+            continue
+        if (isinstance(path, str)
+                and ntpath.basename(path).lower() == "claude.exe"
+                and ntpath.normcase(path) not in isolated):
+            return True
+    return False
+
+
+def _kill_claude_processes():
+    for process in list_claude_processes(include_children=True):
+        try:
+            process.kill()
+        except (psutil.NoSuchProcess, psutil.AccessDenied):
+            pass
+
+
+def launch_claude_desktop(binaries=None):
+    """Unblock the firewall and launch Claude at standard user integrity.
+
+    Starting Claude can make Windows finish a pending update first: the start
+    then fails or brings up a version from a folder that is not isolated yet.
+    Either way, isolate the files that are installed now and start once more.
+    """
+    retried = False
+    try:
+        _start_isolated(binaries, unblock=True)
+    except OSError as error:
+        if _is_package_updating_error(error):
             if not _finish_servicing_claude_package():
                 raise RuntimeError(
                     "Claude Desktop 正在更新或等待完成包注册（错误 15616），"
                     "请确认 Claude 已完全退出后重试。") from error
-            if _EMERGENCY_CUTOFF.is_set():
-                raise RuntimeError("启动期间触发紧急保护，已取消启动。") from error
-            executable, working_dir = find_claude_launch_target()
-            resolved_binaries = (find_all_claude_binaries()
-                                 if binaries is None else binaries)
-            network_isolation.ensure_proxy_isolation(resolved_binaries, proxy_port)
-            if _EMERGENCY_CUTOFF.is_set():
-                raise RuntimeError("启动期间触发紧急保护，已取消启动。") from error
-            win32util.start_process_with_explorer_token(
-                executable, network_isolation.build_launch_args(proxy_port),
-                working_dir)
+        elif not _is_package_moved_error(error):
+            raise
+        _wait_for_registered_claude()
+        _start_isolated()
+        retried = True
     deadline = time.monotonic() + 8.0
     while time.monotonic() < deadline:
+        if _EMERGENCY_CUTOFF.is_set():
+            raise RuntimeError("启动期间触发紧急保护，已取消启动。")
         if list_claude_processes(include_children=False):
-            return True
+            if not runs_outside_isolation():
+                return True
+            _kill_claude_processes()
+            if retried:
+                raise RuntimeError(
+                    "Claude 更新后换了安装位置，已关闭它，请再启动一次。")
+            _wait_for_registered_claude()
+            _start_isolated()
+            retried = True
+            deadline = time.monotonic() + 8.0
         time.sleep(0.2)
     return True
 

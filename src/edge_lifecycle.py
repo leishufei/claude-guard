@@ -258,7 +258,7 @@ class WindowsBrowserLifecycle:
         deadline = time.monotonic() + 19.0
         try:
             _notify(progress,
-                    "正在关闭 Edge，请处理浏览器中尚未保存的页面或退出提示…")
+                    "关闭 Edge，请处理没保存的网页")
             for window in original_windows:
                 self._request_close(window)
             while self.windows(self.processes()):
@@ -475,8 +475,9 @@ class ClaudeGuardWorkflow:
             return self.region_resolver(node, progress)
         import risk_check
         import target_region
-        return target_region.resolve_for_switch(
-            node, risk_check._clash_mixed_port(), progress)
+        port = risk_check._clash_mixed_port()
+        risk_check.wait_for_exit(port)
+        return target_region.resolve_for_switch(node, port, progress)
 
     def _store(self):
         if self.region_store is not None:
@@ -498,15 +499,17 @@ class ClaudeGuardWorkflow:
 
     def _apply_locked(self, mode, progress):
         proxy_snapshot = None
+        self.clash_unreachable = False
         if mode == "usa" and self.proxy is not None:
-            _notify(progress, "正在检查 Clash 与目标节点…")
+            _notify(progress, "检查 Clash 节点")
             proxy_snapshot = self.proxy.prepare_usa()
         elif mode == "china" and self.proxy is not None:
             try:
-                _notify(progress, "正在检查 Clash 状态以关闭代理并切回规则模式…")
+                _notify(progress, "检查 Clash 状态")
                 proxy_snapshot = self.proxy.prepare_china()
             except Exception:
                 proxy_snapshot = None
+                self.clash_unreachable = True
         browser_session = self.browser.close_for_switch(progress)
         failure = None
         proxy_applied = False
@@ -515,27 +518,25 @@ class ClaudeGuardWorkflow:
         try:
             if proxy_snapshot is not None:
                 if mode == "usa":
-                    _notify(progress, "正在设置 Clash 全局目标节点、关闭系统代理并开启 TUN…")
+                    _notify(progress, "切换 Clash 节点")
                     self.proxy.apply_usa(proxy_snapshot)
                 else:
-                    _notify(progress, "正在关闭 Clash 系统代理与 TUN 并切回规则模式…")
+                    _notify(progress, "关闭 Clash 代理")
                     self.proxy.apply_china(proxy_snapshot)
                 proxy_applied = True
             profile = None
             if mode == "usa":
                 from region_core import RegionProfile
-                _notify(progress, "正在经目标节点实测出口所在地区…")
+                _notify(progress, "识别出口地区")
                 region = self._resolve_region(progress)
                 profile = RegionProfile.for_region(region)
-                _notify(progress, "出口地区：{}，正在设置{}时区与{}网页语言…".format(
-                    region.describe(), region.place,
-                    self._store().language_label(region.languages)))
+                _notify(progress, "设置{}的时区和语言".format(region.place))
                 previous_region = self._store().applied_region()
                 self._store().save_applied_region(region)
                 region_saved = True
                 self.last_region = region
             else:
-                _notify(progress, "正在保存时区与 Edge 网页语言…")
+                _notify(progress, "设置北京的时区和语言")
             self.service.apply(mode, profile)
         except Exception as error:
             failure = error
@@ -556,7 +557,7 @@ class ClaudeGuardWorkflow:
                         "{} Clash 恢复失败：{}".format(error, rollback))
         try:
             if browser_session.was_running:
-                _notify(progress, "正在以普通用户权限恢复 Edge 会话…")
+                _notify(progress, "恢复 Edge 网页")
             self.browser.restore(browser_session)
         except Exception as restore_error:
             if failure is None:

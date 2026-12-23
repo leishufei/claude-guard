@@ -1,15 +1,14 @@
-"""Layout and interaction checks for the settings form."""
+"""Layout and interaction checks for the settings panel."""
 
 import sys
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QPoint, QRect, Qt
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QLabel
+from PySide6.QtWidgets import QApplication, QWidget
 
 import claude_tool
 
@@ -37,153 +36,208 @@ def tearDownModule():
     directory.cleanup()
 
 
+NODES = ["🇺🇸 美国 洛杉矶 01", "🇯🇵 日本 东京 01", "🇭🇰 香港 01"]
+
+
 class SettingsLayoutTests(unittest.TestCase):
-    """Exercise the form without touching system configuration or networking."""
+    """Exercise the panel without touching system configuration or networking."""
 
     @classmethod
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
 
     def setUp(self):
-        self.server_patch = patch("claude_tool.read_proxy_server", return_value="")
-        self.server_patch.start()
-        self.addCleanup(self.server_patch.stop)
-        self.card = claude_tool.SettingsCard()
-        self.card.setStyleSheet(claude_tool.QSS)
-        self.addCleanup(self.card.deleteLater)
-        self.addCleanup(self.card.close)
+        # Like in the main window, the panel lives inside another widget.
+        self.host = QWidget()
+        self.host.setStyleSheet(claude_tool.QSS)
+        self.card = claude_tool.SettingsCard(self.host)
+        self.addCleanup(self.host.deleteLater)
+        self.addCleanup(self.host.close)
 
-    def _show(self, width, mode="auto", node="Static proxy"):
+    def _show(self, mode="auto", nodes=NODES, size=(640, 590)):
         self.card.load_values({
-            "targetNode": node,
+            "targetNode": nodes[0],
             "staticIpMode": mode,
             "staticIp": "8.8.8.8",
-        }, [node])
-        self.card.resize(width, self.card.sizeHint().height())
+        }, nodes)
+        self.host.resize(*size)
+        self.host.show()
+        self.host.activateWindow()
+        self.card.resize(*size)
         self.card.show()
+        self.card._slide_animation.stop()
+        self.card._set_slide(1.0)
         self.app.processEvents()
 
-    def test_two_row_settings_remain_inside_supported_widths(self):
-        long_node = "A very long fixed exit node / " * 12
-        for width in (600, 640, 660, 900):
+    def test_controls_never_overlap_or_leave_the_panel(self):
+        many = [f"节点 {number:02d} " + "很长的名字 " * 12
+                for number in range(30)]
+        for size in ((640, 480), (640, 590), (900, 720)):
             for mode in ("auto", "manual"):
-                with self.subTest(width=width, mode=mode):
-                    self._show(width, mode, long_node)
-                    card = self.card
-                    self.assertEqual(card.width(), width)
-                    self.assertTrue(card.mode_combo.isHidden())
-                    self.assertTrue(card.mode_tip.isHidden())
-                    first_row = (card.node_combo, card.refresh_nodes_btn,
-                                 card.mode_segments)
-                    second_row = (card.ip_input, card.detect_ip_btn,
-                                  card.save_btn)
-                    self.assertEqual(card.node_combo.x(), card.ip_input.x())
-                    self.assertGreater(card.ip_input.y(),
-                                       card.node_combo.geometry().bottom())
-                    for row in (first_row, second_row):
-                        centers = [widget.geometry().center().y()
-                                   for widget in row]
-                        self.assertLessEqual(max(centers) - min(centers), 2)
-                    for child in card.findChildren(QLabel) + list(first_row + second_row):
-                        if child.isVisibleTo(card):
-                            self.assertTrue(card.rect().contains(child.geometry()))
-                    self.assertLess(card.node_combo.geometry().right(),
-                                    card.refresh_nodes_btn.x())
-                    self.assertLess(card.ip_input.geometry().right(),
-                                    card.detect_ip_btn.x())
+                with self.subTest(size=size, mode=mode):
+                    self._show(mode, many, size)
+                    card, panel = self.card, self.card.panel
+                    card.show_error("请填写有效的公网 IPv4 地址")
+                    self.app.processEvents()
+                    self.assertEqual(panel.geometry().right(), size[0] - 1)
+                    self.assertEqual(panel.width(), card.PANEL_WIDTH)
+                    visible = [
+                        QRect(widget.mapTo(panel, QPoint(0, 0)), widget.size())
+                        for widget in (*card._controls, card.error_label)
+                        if widget.isVisible()]
+                    for index, area in enumerate(visible):
+                        self.assertTrue(panel.rect().contains(area))
+                        for other in visible[index + 1:]:
+                            self.assertFalse(area.intersects(other))
 
-    def test_segments_sync_with_compatible_mode_combo(self):
-        self._show(640)
+    def test_mode_buttons_show_the_ip_field_only_for_a_fixed_ip(self):
+        self._show()
         card = self.card
         self.assertTrue(card.auto_mode_btn.isChecked())
-        QTest.mouseClick(card.manual_mode_btn, Qt.LeftButton)
-        self.assertEqual(card.mode_combo.currentData(), "manual")
-        self.assertTrue(card.ip_input.isEnabled())
-        self.assertTrue(card.manual_mode_btn.isChecked())
-        self.assertFalse(card.auto_mode_btn.isChecked())
-        QTest.mouseClick(card.manual_mode_btn, Qt.LeftButton)
-        self.assertTrue(card.manual_mode_btn.isChecked())
-        card.mode_combo.setCurrentIndex(0)
-        self.assertTrue(card.auto_mode_btn.isChecked())
+        self.assertFalse(card.ip_input.isVisible())
+        for _ in range(2):
+            QTest.mouseClick(card.manual_mode_btn, Qt.LeftButton)
+            self.assertEqual(card.mode(), "manual")
+            self.assertTrue(card.manual_mode_btn.isChecked())
+            self.assertFalse(card.auto_mode_btn.isChecked())
+            self.assertTrue(card.ip_input.isVisible())
+        QTest.mouseClick(card.auto_mode_btn, Qt.LeftButton)
+        self.assertEqual(card.mode(), "auto")
         self.assertFalse(card.manual_mode_btn.isChecked())
-        self.assertFalse(card.ip_input.isEnabled())
+        self.assertFalse(card.ip_input.isVisible())
 
-    def test_mode_explanation_and_manual_value_survive_switches(self):
-        self._show(640)
+    def test_fixed_ip_survives_switching_modes(self):
+        self._show("manual")
         card = self.card
-        self.assertFalse(card.ip_input.isEnabled())
-        self.assertFalse(card.detect_ip_btn.isEnabled())
-        self.assertIn("实测代理出口", card.mode_tip.text())
-        self.assertIn("绑定基准", card.mode_tip.text())
-        self.assertIn("不可手动编辑", card.mode_tip.text())
-        for index, mode in enumerate(("auto", "manual")):
-            card.mode_combo.setCurrentIndex(index)
-            self.assertEqual(card.mode_tip.toolTip(), card._MODE_TIPS[mode])
-            self.assertEqual(card.mode_combo.toolTip(), card._MODE_TIPS[mode])
-            self.assertEqual(card.mode_combo.itemData(index, Qt.ToolTipRole),
-                             card._MODE_TIPS[mode])
-            self.assertNotIn("\n", card.mode_tip.text())
-            self.assertNotIn("•", card.mode_tip.text())
-        card.mode_combo.setCurrentIndex(1)
-        self.assertTrue(card.ip_input.isEnabled())
-        self.assertTrue(card.detect_ip_btn.isEnabled())
-        self.assertIn("填写", card.mode_tip.text())
-        self.assertIn("固定公网 IPv4", card.mode_tip.text())
-        self.assertIn("严格校验", card.mode_tip.text())
+        emitted = []
+        card.saved.connect(emitted.append)
         card.ip_input.setFocus()
         card.ip_input.selectAll()
         QTest.keyClicks(card.ip_input, "9.9.9.9")
-        card.mode_combo.setCurrentIndex(0)
-        emitted = []
-        card.saved.connect(emitted.append)
+        card.auto_mode_btn.click()
         card.save_btn.click()
         self.assertEqual(emitted[-1]["staticIp"], "9.9.9.9")
         self.assertEqual(emitted[-1]["staticIpMode"], "auto")
-        card.mode_combo.setCurrentIndex(1)
+        card.manual_mode_btn.click()
         self.assertEqual(card.ip_input.text(), "9.9.9.9")
-        card.save_btn.click()
+        QTest.keyClick(card.ip_input, Qt.Key_Return)
         self.assertEqual(emitted[-1], {
-            "targetNode": "Static proxy",
+            "targetNode": NODES[0],
             "staticIpMode": "manual",
             "staticIp": "9.9.9.9",
             "autoSwitchChinaOnClose": False,
         })
 
-    def test_tab_order_skips_disabled_ip_controls_and_labels_have_buddies(self):
-        self._show(660, "manual")
+    def test_save_waits_for_a_real_change(self):
+        self._show("manual")
         card = self.card
-        expected = (card.node_combo, card.refresh_nodes_btn, card.auto_mode_btn,
-                    card.manual_mode_btn, card.ip_input, card.detect_ip_btn,
-                    card.auto_china_checkbox, card.save_btn)
-        card.activateWindow()
-        card.node_combo.setFocus()
+        saved = []
+        card.saved.connect(saved.append)
+        self.assertFalse(card.save_btn.isEnabled())
+        QTest.keyClick(card.ip_input, Qt.Key_Return)
+        self.assertEqual(saved, [])
+        for change, undo in (
+                (lambda: card.node_list.select(NODES[1]),
+                 lambda: card.node_list.select(NODES[0])),
+                (lambda: card.set_mode("auto"),
+                 lambda: card.set_mode("manual")),
+                (lambda: card.ip_input.setText("1.1.1.1"),
+                 lambda: card.ip_input.setText("8.8.8.8")),
+                (lambda: card.auto_china_checkbox.setChecked(True),
+                 lambda: card.auto_china_checkbox.setChecked(False))):
+            change()
+            self.assertTrue(card.save_btn.isEnabled())
+            undo()
+            self.assertFalse(card.save_btn.isEnabled())
+        # A refreshed node list keeps the edit and the saved baseline apart.
+        card.node_list.select(NODES[1])
+        card.set_nodes([NODES[2]])
+        self.assertEqual(card.node_list.node(), NODES[1])
+        self.assertTrue(card.save_btn.isEnabled())
+
+    def test_node_list_searches_and_flags_refused_regions(self):
+        self._show()
+        nodes = self.card.node_list
+        note = claude_tool.NodeDelegate.NOTE_ROLE
+        self.assertFalse(self.card.node_search.isVisible())
+        self.assertEqual(
+            [bool(nodes.item(row).data(note)) for row in range(3)],
+            [False, False, True])
+        for row in range(3):
+            self.assertEqual(nodes.item(row).toolTip(), NODES[row])
+
+        QTest.mouseClick(nodes.viewport(), Qt.LeftButton,
+                         pos=nodes.visualItemRect(nodes.item(1)).center())
+        self.assertEqual(nodes.node(), NODES[1])
+        QTest.keyClick(nodes, Qt.Key_Up)
+        self.assertEqual(nodes.node(), NODES[0])
+
+        many = [f"US {number:02d}" for number in range(12)] + ["JP 01"]
+        self._show(nodes=many)
+        self.assertTrue(self.card.node_search.isVisible())
+        self.card.node_search.setText("jp")
+        self.assertEqual(
+            [name for row, name in enumerate(nodes.nodes())
+             if not nodes.item(row).isHidden()], ["JP 01"])
+        # Filtering must not change which node is selected.
+        self.assertEqual(nodes.node(), "US 00")
+
+    def test_unknown_saved_node_stays_selected_until_replaced(self):
+        self.card.load_values({"targetNode": "旧节点"}, NODES)
+        self.assertEqual(self.card.node_list.nodes(), ["旧节点"] + NODES)
+        self.assertEqual(self.card.node_list.node(), "旧节点")
+        self.card.load_values({"targetNode": ""}, NODES)
+        self.assertEqual(self.card.node_list.node(), "")
+
+    def test_escape_scrim_and_close_button_dismiss_the_panel(self):
+        card = self.card
+        closed = []
+        card.visibility_changed.connect(closed.append)
+        ways = {
+            "escape in the list":
+                lambda: QTest.keyClick(card.node_list, Qt.Key_Escape),
+            "escape in a field":
+                lambda: QTest.keyClick(card.ip_input, Qt.Key_Escape),
+            "outside click":
+                lambda: QTest.mouseClick(card, Qt.LeftButton, pos=QPoint(20, 80)),
+            "close button": card.close_btn.click,
+        }
+        for name, dismiss in ways.items():
+            self._show("manual")
+            card.ip_input.setFocus()
+            self.app.processEvents()
+            closed.clear()
+            dismiss()
+            self.app.processEvents()
+            self.assertFalse(card.isVisible(), name)
+            self.assertEqual(closed, [False], name)
+        # Clicking an empty part of the panel is not a click outside it.
+        self._show()
+        QTest.mouseClick(card.panel, Qt.LeftButton, pos=QPoint(8, 300))
+        self.assertTrue(card.isVisible())
+
+    def test_tab_cycles_inside_the_panel_and_skips_hidden_fields(self):
+        self._show("manual")
+        card = self.card
+        card.auto_china_checkbox.setChecked(True)
+        card.setFocus()
         self.app.processEvents()
-        for current, following in zip(expected, expected[1:]):
-            self.assertEqual(self.app.focusWidget(), current)
-            QTest.keyClick(current, Qt.Key_Tab)
-            self.assertEqual(self.app.focusWidget(), following)
-        card.mode_combo.setCurrentIndex(0)
+        expected = [card.close_btn, card.refresh_nodes_btn, card.node_list,
+                    card.auto_mode_btn, card.manual_mode_btn, card.ip_input,
+                    card.detect_ip_btn, card.auto_china_checkbox,
+                    card.save_btn, card.close_btn]
+        for following in expected:
+            QTest.keyClick(self.app.focusWidget(), Qt.Key_Tab)
+            self.assertIs(self.app.focusWidget(), following)
+        QTest.keyClick(card.close_btn, Qt.Key_Backtab)
+        self.assertIs(self.app.focusWidget(), card.save_btn)
+        card.set_mode("auto")
         card.manual_mode_btn.setFocus()
         QTest.keyClick(card.manual_mode_btn, Qt.Key_Tab)
-        self.assertEqual(self.app.focusWidget(), card.auto_china_checkbox)
-        QTest.keyClick(card.auto_china_checkbox, Qt.Key_Tab)
-        self.assertEqual(self.app.focusWidget(), card.save_btn)
-        buddies = {label.buddy() for label in card.findChildren(QLabel)}
-        for field in (card.node_combo, card.mode_combo, card.ip_input):
-            self.assertIn(field, buddies)
+        self.assertIs(self.app.focusWidget(), card.auto_china_checkbox)
+        for field in (card.node_list, card.ip_input, card.close_btn,
+                      card.node_search):
             self.assertTrue(field.accessibleName())
-
-    @patch("claude_tool.read_proxy_server", return_value="exit." + "long." * 40 + "net")
-    def test_long_domain_stays_inside_disabled_field(self, _read_server):
-        for width in (640, 660, 900):
-            with self.subTest(width=width):
-                self._show(width)
-                self.assertEqual(self.card.width(), width)
-                self.assertIn("实测出口", self.card.ip_input.placeholderText())
-                self.assertFalse(self.card.ip_input.isEnabled())
-                self.assertTrue(self.card.rect().contains(self.card.ip_input.geometry()))
-                self.assertLess(self.card.ip_input.geometry().right(),
-                                self.card.detect_ip_btn.x())
 
 
 if __name__ == "__main__":

@@ -9,6 +9,7 @@ import unittest
 import urllib.error
 from contextlib import ExitStack
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -230,7 +231,8 @@ class BinaryDiscoveryTests(unittest.TestCase):
                 patch("claude_desktop.network_isolation.ensure_proxy_isolation") as isolate, \
                 patch("claude_desktop.allow_claude_traffic", return_value=True), \
                 patch("win32util.start_process_with_explorer_token") as start, \
-                patch("claude_desktop.list_claude_processes", return_value=[Mock()]):
+                patch("claude_desktop.list_claude_processes", return_value=[Mock()]), \
+                patch("win32util.process_image_path", side_effect=OSError):
             self.assertTrue(claude_desktop.launch_claude_desktop())
         target = os.path.join(os.environ["LOCALAPPDATA"], "Microsoft", "WindowsApps",
                               "claude-desktop.exe")
@@ -479,7 +481,8 @@ class FirewallGuardTests(unittest.TestCase):
         with patch("claude_desktop.find_claude_launch_target",
                    return_value=("claude.exe", "C:\\Claude")), \
                 patch("win32util.start_process_with_explorer_token") as start, \
-                patch("claude_desktop.list_claude_processes", return_value=[Mock()]):
+                patch("claude_desktop.list_claude_processes", return_value=[Mock()]), \
+                patch("win32util.process_image_path", side_effect=OSError):
             self.assertTrue(claude_desktop.launch_claude_desktop())
         start.assert_called_once()
 
@@ -902,7 +905,8 @@ class EnvironmentMonitorTests(unittest.TestCase):
                       return_value=True) as repair, \
                 patch("win32util.start_process_with_explorer_token",
                       side_effect=[updating_error, 4321]) as start, \
-                patch("claude_desktop.list_claude_processes", return_value=[Mock()]):
+                patch("claude_desktop.list_claude_processes", return_value=[Mock()]), \
+                patch("win32util.process_image_path", side_effect=OSError):
             self.assertTrue(claude_desktop.launch_claude_desktop())
         repair.assert_called_once()
         self.assertEqual(start.call_count, 2)
@@ -925,6 +929,148 @@ class EnvironmentMonitorTests(unittest.TestCase):
                       side_effect=updating_error):
             with self.assertRaisesRegex(RuntimeError, "15616"):
                 claude_desktop.launch_claude_desktop()
+
+
+class UpdateDuringLaunchTests(unittest.TestCase):
+    """Windows swaps in a pending Claude update when Claude is started."""
+
+    OLD = r"C:\Apps\Claude_1\claude.exe"
+    NEW = r"C:\Apps\Claude_2\claude.exe"
+
+    def setUp(self):
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        self.find_binaries = claude_desktop.find_all_claude_binaries
+        mock_isolated = patch("claude_desktop._isolated_binaries", new=())
+        stack.enter_context(mock_isolated)
+        self.installed = self.OLD
+        self.running = []
+
+        def mock(target, **kwargs):
+            return stack.enter_context(patch(target, **kwargs))
+
+        mock("claude_desktop._FIREWALL_LOCK", new=threading.RLock())
+        mock("claude_desktop._EMERGENCY_CUTOFF", new=threading.Event())
+        mock("claude_desktop.time.sleep")
+        mock("protected_session.active_port", return_value=18080)
+        self.target = mock(
+            "claude_desktop.find_claude_launch_target",
+            side_effect=lambda: ("claude-desktop.exe",
+                                 self.installed.rpartition("\\")[0]))
+        mock("claude_desktop.find_all_claude_binaries",
+             side_effect=lambda: [self.installed])
+        self.isolate = mock(
+            "claude_desktop.network_isolation.ensure_proxy_isolation")
+        self.allow = mock(
+            "claude_desktop.allow_claude_traffic", return_value=True)
+        self.start = mock("win32util.start_process_with_explorer_token",
+                          side_effect=self._start)
+        mock("claude_desktop.list_claude_processes",
+             side_effect=lambda include_children=True: list(self.running))
+        mock("win32util.process_image_path", side_effect=lambda pid: pid)
+        self.updates = []
+
+    def _start(self, _executable, _arguments, working_directory):
+        if self.updates:
+            self.updates.pop(0)()
+        folder = self.installed.rpartition("\\")[0]
+        if folder != working_directory:
+            raise OSError(267, "无法以普通权限启动目标程序（目录名称无效。）")
+        self._run(self.installed)
+
+    def _run(self, path):
+        process = Mock(pid=path)
+        process.kill.side_effect = lambda: self.running.remove(process)
+        self.running.append(process)
+
+    def _install_new(self):
+        self.installed = self.NEW
+
+    def test_replaced_folder_is_isolated_again_before_the_second_start(self):
+        self.updates = [self._install_new]
+        self.assertTrue(claude_desktop.launch_claude_desktop([self.OLD]))
+        self.assertEqual([call.args[0] for call in self.isolate.call_args_list],
+                         [[self.OLD], [self.NEW]])
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual([process.pid for process in self.running], [self.NEW])
+        # The firewall block is lifted once; a second delete would fail.
+        self.allow.assert_called_once_with()
+
+    def test_registration_may_take_a_moment(self):
+        self.updates = [self._install_new]
+        find = self.target.side_effect
+        answers = [find, RuntimeError("busy"), RuntimeError("busy"), find, find]
+
+        def flaky():
+            answer = answers.pop(0)
+            if isinstance(answer, Exception):
+                raise answer
+            return answer()
+
+        self.target.side_effect = flaky
+        self.assertTrue(claude_desktop.launch_claude_desktop([self.OLD]))
+        self.assertEqual(answers, [])
+
+    def test_new_version_outside_the_isolation_is_closed_and_restarted(self):
+        original = self.start.side_effect
+
+        def start(*args):
+            if self.start.call_count == 1:
+                self._install_new()
+                self._run(self.NEW)
+                return
+            original(*args)
+
+        self.start.side_effect = start
+        self.assertTrue(claude_desktop.launch_claude_desktop([self.OLD]))
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual(self.isolate.call_args.args[0], [self.NEW])
+        self.assertEqual(len(self.running), 1)
+
+    def test_gives_up_when_the_version_keeps_changing(self):
+        self.start.side_effect = lambda *args: self._run(self.NEW)
+        with self.assertRaisesRegex(RuntimeError, "再启动一次"):
+            claude_desktop.launch_claude_desktop([self.OLD])
+        self.assertEqual(self.start.call_count, 2)
+        self.assertEqual(self.running, [])
+
+    def test_other_start_errors_are_not_retried(self):
+        self.start.side_effect = OSError(5, "拒绝访问")
+        with self.assertRaises(OSError):
+            claude_desktop.launch_claude_desktop([self.OLD])
+        self.start.assert_called_once()
+
+    def test_cutoff_during_the_update_prevents_the_second_start(self):
+        def update_and_cut_off():
+            self._install_new()
+            claude_desktop._EMERGENCY_CUTOFF.set()
+
+        self.updates = [update_and_cut_off]
+        with self.assertRaises(RuntimeError):
+            claude_desktop.launch_claude_desktop([self.OLD])
+        self.start.assert_called_once()
+
+    def test_restart_into_another_version_is_noticed(self):
+        claude_desktop.launch_claude_desktop([self.OLD])
+        self.assertFalse(claude_desktop.runs_outside_isolation())
+        self.running.clear()
+        self._run(self.NEW)
+        self.assertTrue(claude_desktop.runs_outside_isolation())
+
+    def test_classic_installer_isolates_the_version_folders(self):
+        with TemporaryDirectory() as folder:
+            real = os.path.join(folder, "AnthropicClaude", "app-1.2.3", "claude.exe")
+            os.makedirs(os.path.dirname(real))
+            Path(real).touch()
+            with patch.dict(os.environ, {"LOCALAPPDATA": folder}), \
+                    patch("claude_desktop._find_msix_executables", return_value=[]):
+                self.assertIn(real, self.find_binaries())
+
+    def test_cutoff_while_waiting_for_claude_ends_the_launch(self):
+        self.start.side_effect = (
+            lambda *args: claude_desktop._EMERGENCY_CUTOFF.set())
+        with self.assertRaisesRegex(RuntimeError, "紧急保护"):
+            claude_desktop.launch_claude_desktop([self.OLD])
 
 
 if __name__ == "__main__":

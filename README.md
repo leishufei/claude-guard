@@ -50,7 +50,7 @@ pip install -r requirements.txt
 python main.py
 ```
 
-首次使用时，打开右上角 **`节点与 IP 设置`**，刷新并选择目标 Clash 节点后保存即可（配置保存在 `%LOCALAPPDATA%\ClaudeGuard\settings.json`）。
+首次使用时，点击“节点”一行右侧的 **`节点与 IP 设置`**，刷新并选择目标 Clash 节点后保存即可（配置保存在 `%LOCALAPPDATA%\ClaudeGuard\settings.json`）。
 
 > 常用启动参数：`--preview`（仅预览界面）、`--tray-startup`（静默托盘启动）、`--exit`（退出后台实例）。
 

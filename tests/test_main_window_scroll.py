@@ -10,8 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from PySide6.QtCore import QPoint, QPointF, QRect, Qt
 from PySide6.QtGui import QFont, QWheelEvent
-from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QApplication, QFrame
+from PySide6.QtWidgets import QApplication
 
 import claude_tool
 
@@ -47,13 +46,6 @@ class MainWindowScrollTests(unittest.TestCase):
         cls.app = QApplication.instance() or claude_tool._create_application()
 
     def setUp(self):
-        # Let native combo animations from earlier tests finish before cleanup.
-        QTest.qWait(500)
-        popup = self.app.activePopupWidget()
-        if popup is not None:
-            popup.close()
-            self.app.processEvents()
-        self.assertIsNone(self.app.activePopupWidget())
         with patch("claude_tool.risk_check.load_settings", return_value={}), patch(
                 "claude_tool.read_proxy_server", return_value=""):
             self.window = claude_tool.MainWindow()
@@ -94,10 +86,15 @@ class MainWindowScrollTests(unittest.TestCase):
             {"name": name, "status": "pass", "detail": "Preview check passed."}
             for name in claude_tool.risk_check.ITEM_NAMES
         ])
-        self.window.settings_card.show()
         self.window.risk_card.set_expanded(True)
         self.window.fit_height()
         self._settle()
+
+    def _bottom_gap(self):
+        """Space under the last row, which the floating tip needs (54 px)."""
+        root, risk = self.window.root, self.window.risk_card
+        return root.height() - risk.mapTo(
+            root, risk.rect().bottomLeft()).y() - 1
 
     def _wheel(self, delta):
         viewport = self.window.scroll.viewport()
@@ -121,7 +118,6 @@ class MainWindowScrollTests(unittest.TestCase):
                 self.assertGreater(bar.maximum(), 0)
                 self.assertFalse(bar.isVisible())
                 self.assertEqual(self._widths(), widths)
-                self.window.settings_card.hide()
                 self.window.risk_card.set_expanded(False)
                 self.window.fit_height()
                 self._settle()
@@ -155,7 +151,6 @@ class MainWindowScrollTests(unittest.TestCase):
         self.assertEqual(bar.value(), 0)
 
     def test_visible_window_grows_and_shrinks_with_details(self):
-        self.window.settings_card.hide()
         self.window.risk_card.set_expanded(False)
         self.window.hide_status()
         self.window.fit_height()
@@ -164,29 +159,13 @@ class MainWindowScrollTests(unittest.TestCase):
         self._expand()
         self.assertGreater(self.window.height(), compact_height)
         self.assertLessEqual(self.window.height(), 720)
-        self.window.settings_card.hide()
         self.window.risk_card.set_expanded(False)
         self.window.fit_height()
         self._settle()
         self.assertLessEqual(self.window.height(), compact_height + 4)
-        footer = self.window.findChild(QFrame, "Footer")
-        risk_bottom = self.window.risk_card.mapTo(
-            self.window.centralWidget(),
-            self.window.risk_card.rect().bottomLeft(),
-        ).y()
-        bottom_gap = footer.y() - risk_bottom - 1
-        self.assertLessEqual(bottom_gap, 24)
+        self.assertEqual(self._bottom_gap(), 54)
 
     def test_collapsing_and_clearing_cards_never_leaves_stale_bottom_whitespace(self):
-        footer = self.window.findChild(QFrame, "Footer")
-
-        def bottom_gap():
-            risk_bottom = self.window.risk_card.mapTo(
-                self.window.centralWidget(),
-                self.window.risk_card.rect().bottomLeft(),
-            ).y()
-            return footer.y() - risk_bottom - 1
-
         # 1. Expand 9 risk items -> collapse & clear (China switch) -> re-expand empty RiskCard
         self.window.set_risk_items([
             {"name": name, "status": "risk", "detail": "检测到风险详情说明"}
@@ -199,7 +178,7 @@ class MainWindowScrollTests(unittest.TestCase):
         self._settle()
         self.window.risk_card.set_expanded(True)
         self._settle()
-        self.assertLessEqual(bottom_gap(), 24)
+        self.assertEqual(self._bottom_gap(), 54)
 
         # 2. Expand 9 risk items -> clear_risk while still expanded
         self.window.set_risk_items([
@@ -209,7 +188,7 @@ class MainWindowScrollTests(unittest.TestCase):
         self._settle()
         self.window.clear_risk()
         self._settle()
-        self.assertLessEqual(bottom_gap(), 24)
+        self.assertEqual(self._bottom_gap(), 54)
 
         # 3. Long wrapped status -> hide_status -> short status
         self.window.risk_card.set_expanded(False)
@@ -218,22 +197,28 @@ class MainWindowScrollTests(unittest.TestCase):
         self._settle()
         self.window.hide_status()
         self._settle()
-        self.assertLessEqual(bottom_gap(), 24)
+        self.assertEqual(self._bottom_gap(), 54)
         self.window.set_status("正常", "短提示", False)
         self._settle()
-        self.assertLessEqual(bottom_gap(), 24)
+        self.assertEqual(self._bottom_gap(), 54)
 
-    def test_topbar_and_footer_stay_pinned_when_content_scrolls(self):
+    def test_scroll_hint_shows_only_while_content_remains_below(self):
+        hint = self.window.scroll_hint
+        self.assertFalse(hint.isVisible())
         self._expand()
+        self.assertTrue(hint.isVisible())
+        self.assertTrue(self.window.scroll.rect().contains(hint.geometry()))
         bar = self.window.scroll.verticalScrollBar()
-        self.assertGreater(bar.maximum(), 0)
-        self._wheel(-120)
-        self.assertGreater(bar.value(), 0)
-        shell_rect = self.window.centralWidget().rect()
-        self.assertTrue(shell_rect.contains(self.window.top_frame.geometry()))
-        self.assertTrue(shell_rect.contains(self.window.footer.geometry()))
-        self.assertEqual(
-            self.window.footer.geometry().bottom(), shell_rect.bottom())
+        # The tip uses the same spot, so the arrow makes way for it.
+        self.window.tip.show_busy("检测中 1/9")
+        self._settle()
+        self.assertFalse(hint.isVisible())
+        self.window.tip.dismiss()
+        self._settle()
+        self.assertTrue(hint.isVisible())
+        bar.setValue(bar.maximum())
+        self._settle()
+        self.assertFalse(hint.isVisible())
 
 
 if __name__ == "__main__":

@@ -1,4 +1,5 @@
 import json
+import os
 import queue
 import socket
 import ssl
@@ -624,6 +625,82 @@ class RiskCheckTests(unittest.TestCase):
         self.assertEqual(requests_served[0], (1, 0))
         self.assertEqual(requests_served[1], (1, 1))
         self.assertEqual(requests_served[2], (2, 0))
+
+
+class SettingsFileTests(unittest.TestCase):
+
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = os.path.join(directory.name, "settings.json")
+        risk_check.save_settings({"targetNode": "NodeA", "extra": 1}, self.path)
+
+    def _raw(self):
+        with open(self.path, encoding="utf-8") as file:
+            return file.read()
+
+    def test_unreadable_file_is_never_replaced_by_defaults(self):
+        with open(self.path, "w", encoding="utf-8") as file:
+            file.write('{"targetNode": "Nod')
+        self.assertEqual(risk_check.load_settings(self.path)["targetNode"], "")
+        self.assertEqual(self._raw(), '{"targetNode": "Nod')
+
+    def test_locked_file_is_reported_and_keeps_its_content(self):
+        before = self._raw()
+        with patch("risk_check.time.sleep"), \
+                patch("builtins.open", side_effect=PermissionError("locked")):
+            with self.assertRaises(PermissionError):
+                risk_check.save_settings({"targetNode": "NodeB"}, self.path)
+        self.assertEqual(self._raw(), before)
+
+    def test_brief_lock_is_waited_out(self):
+        replace, attempts = os.replace, []
+
+        def busy_twice(source, target):
+            attempts.append(target)
+            if len(attempts) < 3:
+                raise PermissionError("locked")
+            replace(source, target)
+
+        with patch("risk_check.time.sleep"), \
+                patch("risk_check.os.replace", side_effect=busy_twice):
+            risk_check.save_settings({"targetNode": "NodeB"}, self.path)
+        saved = risk_check.load_settings(self.path)
+        self.assertEqual((saved["targetNode"], saved["extra"]), ("NodeB", 1))
+        self.assertEqual(os.listdir(os.path.dirname(self.path)),
+                         ["settings.json"])
+
+    def test_readers_never_see_half_a_file(self):
+        seen, stop = set(), threading.Event()
+
+        def read():
+            while not stop.is_set():
+                seen.add(risk_check.load_settings(self.path)["targetNode"])
+
+        readers = [threading.Thread(target=read) for _ in range(3)]
+        for reader in readers:
+            reader.start()
+        for index in range(150):
+            risk_check.save_settings({"index": index}, self.path)
+        stop.set()
+        for reader in readers:
+            reader.join(5)
+        self.assertEqual(seen, {"NodeA"})
+
+
+class WaitForExitTests(unittest.TestCase):
+
+    def test_waits_until_the_new_route_answers(self):
+        with patch("risk_check.HttpClient"), patch("risk_check.time.sleep"), \
+                patch("risk_check.fetch_trace_ip",
+                      side_effect=["", "", "8.8.8.8"]) as probe:
+            self.assertTrue(risk_check.wait_for_exit(7890, timeout=5))
+        self.assertEqual(probe.call_count, 3)
+
+    def test_gives_up_after_the_timeout(self):
+        with patch("risk_check.HttpClient"), patch("risk_check.time.sleep"), \
+                patch("risk_check.fetch_trace_ip", return_value=""):
+            self.assertFalse(risk_check.wait_for_exit(7890, timeout=0))
 
 
 if __name__ == "__main__":

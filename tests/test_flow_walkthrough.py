@@ -369,6 +369,7 @@ class Machine:
 
         p(risk_check, "SETTINGS_PATH", self.settings_path)
         p(risk_check, "HttpClient", make_http(world))
+        p(risk_check, "EXIT_READY_SECONDS", 0.0)
         p(risk_check, "probe_stun", lambda: [world.exit_for_claude().ip])
         p(risk_check, "probe_dns", lambda client, country: (
             ["1.0.0.1"], {"1.0.0.1": {
@@ -393,6 +394,8 @@ class Machine:
         p(win32util, "start_process_with_explorer_token",
           lambda exe, args, directory: world.spawn_claude(args))
         p(win32util, "is_service_running", lambda name: False)
+        p(win32util, "process_image_path",
+          lambda pid: r"C:\Program Files\Claude\claude.exe")
 
         p(claude_desktop, "_run_system", self._netsh)
         p(claude_desktop, "list_claude_processes",
@@ -517,8 +520,7 @@ class WalkthroughBase(unittest.TestCase):
                 return
             time.sleep(0.01)
         self.fail("timed out waiting for " + message
-                  + "; status=" + self.window.status_title.text()
-                  + " / " + self.window.status_detail.text()
+                  + "; status=" + self.status()
                   + "; errors=" + repr(self.world.errors))
 
     def wait_idle(self, timeout=20.0):
@@ -534,8 +536,22 @@ class WalkthroughBase(unittest.TestCase):
         self.app.processEvents()
 
     def status(self):
-        return (self.window.status_title.text()
-                + "｜" + self.window.status_detail.text())
+        """Everything the window says about what just happened."""
+        window = self.window
+        texts = [window.claude_card.state_title.text(), window.tip.text()]
+        if not window.reason_row.isHidden():
+            texts.append(self.reason())
+        if not window.settings_card.isHidden():
+            texts.append(window.settings_card.error_label.text())
+        text = "｜".join(filter(None, texts))
+        self.assertNotIn("。", text)
+        return text
+
+    def reason(self):
+        return self.window.reason_row.text_label.text()
+
+    def has_notice(self):
+        return self.window.claude_card.message() is not None
 
     # -- user actions ------------------------------------------------------
     def save_settings(self, node, mode="auto", ip="", auto_switch_china=None):
@@ -545,14 +561,14 @@ class WalkthroughBase(unittest.TestCase):
         self.wait_for(lambda: self.controller._nodes_task is None,
                       message="node list")
         card = window.settings_card
-        index = card.node_combo.findText(node)
-        self.assertGreaterEqual(index, 0, "node offered in list: " + node)
-        card.node_combo.setCurrentIndex(index)
-        card._select_mode(0 if mode == "auto" else 1)
+        self.assertIn(node, card.node_list.nodes())
+        card.node_list.select(node)
+        card.set_mode(mode)
         if mode == "manual":
             card.ip_input.setText(ip)
         if auto_switch_china is not None:
             card.auto_china_checkbox.setChecked(bool(auto_switch_china))
+        self.assertEqual(card.save_btn.isEnabled(), card.is_dirty())
         card.save_btn.click()
         self.app.processEvents()
 
@@ -566,7 +582,11 @@ class WalkthroughBase(unittest.TestCase):
         self.app.processEvents()
 
     def switch_overseas(self):
-        self.click(self.window.apply_button)
+        self.click(self.window.usa_card)
+        self.wait_idle()
+
+    def switch_china(self):
+        self.click(self.window.china_card)
         self.wait_idle()
 
     def safe_launch(self):
@@ -607,22 +627,28 @@ class HappyPathWalkthrough(WalkthroughBase):
 
         # S1 startup in China mode, nothing configured yet.
         self.assertEqual(controller.current_mode, "china")
-        self.assertEqual(window.apply_button.text(), "切换美国模式")
-        self.assertEqual(window.china_card.title_label.text(), "中国 · 北京")
-        self.assertEqual(window.usa_card.title_label.text(), "美国 · 洛杉矶")
+        self.assertTrue(window.china_card.is_active())
+        self.assertEqual(window.china_card.action_label.text(), "")
+        self.assertEqual(window.usa_card.action_label.text(), "切换")
+        self.assertEqual(window.china_card.title_label.text(), "中国 北京")
+        self.assertEqual(window.usa_card.title_label.text(), "美国 洛杉矶")
+        self.assertIn("Claude 没有运行", self.status())
+        self.assertFalse(self.has_notice())
+        self.assertEqual(window.node_row.text(), "还没有选择")
         self.assertFalse(world.firewall_blocked)
 
         # S2 choose the Japanese node; the card predicts Tokyo / ja-JP.
         self.save_settings(JP_NODE)
         self.assertEqual(self.machine.read_settings()["targetNode"], JP_NODE)
-        self.assertIn("节点与 IP 设置已保存", self.status())
-        self.assertIn("日本 · 东京（ja-JP）", self.status())
-        self.assertIn("依据节点名称推断", self.status())
-        self.assertEqual(window.apply_button.text(), "切换日本模式")
-        self.assertEqual(window.usa_card.title_label.text(), "日本 · 东京")
+        self.assertEqual(window.tip.text(), "设置已保存")
+        self.assertTrue(window.settings_card.isHidden())
+        self.assertEqual(window.node_row.text(), JP_NODE)
+        self.assertEqual(window.usa_card.title_label.text(), "日本 东京")
+        self.assertIn("日本 · 东京（ja-JP）", window.usa_card.toolTip())
+        self.assertIn("依据节点名称推断", window.usa_card.toolTip())
         self.assertEqual(window.target_region().timezone_id,
                          "Tokyo Standard Time")
-        self.assertEqual(window.usa_card.offset_chip.text(), "UTC+09:00")
+        self.assertIn("UTC+09:00", window.usa_card.toolTip())
 
         # S3 switch overseas: Clash first, then measured region, then Edge.
         world.log.clear()
@@ -641,10 +667,14 @@ class HappyPathWalkthrough(WalkthroughBase):
         self.assertEqual(applied["source"], "exit_ip")
         self.assertEqual(applied["node"], JP_NODE)
         self.assertEqual(controller.current_mode, "usa")
-        self.assertEqual(window.apply_button.text(), "切回中国模式")
+        self.assertTrue(window.usa_card.is_active())
+        self.assertEqual(window.tip.text(), "已切到东京")
+        self.assertEqual(window.china_card.action_label.text(), "切换")
         self.assertEqual(set(self.report_statuses().values()), {"pass"},
                          self.report_statuses())
-        self.assertIn("检测通过", self.status())
+        self.assertIn("9 项全部通过", window.risk_card.summary())
+        self.assertEqual(window.risk_card.strip.states(), ["pass"] * 9)
+        self.assertFalse(self.has_notice(), self.status())
 
         # S4 safe launch while already overseas: no second switch.
         world.log.clear()
@@ -657,38 +687,52 @@ class HappyPathWalkthrough(WalkthroughBase):
         self.assertEqual(world.launch_args[0],
                          "--proxy-server=http://127.0.0.1:{}".format(
                              protected_session.active_port()))
-        self.assertIn("双重防漏守护运行中", self.status())
-        self.assertIn(EXITS[JP_NODE].ip, window.endpoint_pill.toolTip()
-                      + window.endpoint_pill.text())
+        self.assertIn("Claude 正在运行", self.status())
+        self.assertFalse(self.has_notice(), self.status())
+        self.assertEqual(window.tip.text(), "Claude 已启动")
+        self.assertRegex(window.process_card.row.text(), r"^\d+ 个$")
+        self.assertEqual(window.exit_row.text(), EXITS[JP_NODE].ip)
         time.sleep(0.6)
         self.tick()
         self.assertFalse(controller.cutoff_triggered, self.status())
 
         # S4b node edits are refused while Claude runs; unchanged save is fine.
         self.save_settings(US_NODE)
-        self.assertIn("Claude 运行中，暂不能修改节点", self.status())
+        self.assertIn("请先关闭它再改节点或 IP", self.status())
+        self.assertFalse(window.settings_card.isHidden())
         self.assertEqual(self.machine.read_settings()["targetNode"], JP_NODE)
-        self.save_settings(JP_NODE)
-        self.assertIn("节点与 IP 设置已保存", self.status())
+        self.save_settings(JP_NODE, auto_switch_china=True)
+        self.assertEqual(window.tip.text(), "设置已保存")
+        self.save_settings(JP_NODE, auto_switch_china=False)
+        self.assertTrue(window.settings_card.isHidden())
         time.sleep(0.3)
         self.tick()
         self.assertFalse(controller.cutoff_triggered)
 
         # S5 someone flips the timezone back: the guard cuts Claude off.
+        # An open settings panel must not cover that.
+        window.toggle_settings()
+        self.assertFalse(window.settings_card.isHidden())
         world.tz = "Pacific Standard Time"
         self.wait_for(lambda: controller.cutoff_triggered, 5, "cutoff")
         self.tick()
         self.assertFalse(world.claude_running)
         self.assertTrue(world.firewall_blocked)
-        self.assertIn("已触发紧急保护", self.status())
-        self.assertEqual(controller._drift_label, "→ 时区变更")
-        self.assertTrue(window.claude_card.quick_fix_btn.isVisible()
-                        or window.claude_card.quick_fix_btn.isEnabled())
+        self.assertIn("已切断 Claude 的网络", self.status())
+        self.assertEqual(self.reason(), "系统时区变成了 Pacific Standard Time")
+        self.assertTrue(window.settings_card.isHidden())
+        self.assertFalse(self.has_notice(), self.status())
+        self.assertEqual(window.risk_card.summary(), "结果已过期，需要重测")
+        self.assertTrue(window.quick_fix_btn.isVisibleTo(window.claude_card))
+        self.assertEqual(window.quick_fix_btn.text(), "恢复日本模式")
 
         # S5b quick fix re-applies Tokyo without touching Clash again.
         world.log.clear()
-        self.click(window.claude_card.quick_fix_btn)
+        self.click(window.quick_fix_btn)
         self.wait_idle()
+        self.assertFalse(window.quick_fix_btn.isVisibleTo(window.claude_card))
+        self.assertIn("Claude 没有运行", self.status())
+        self.assertTrue(window.reason_row.isHidden())
         self.assertEqual(world.tz, "Tokyo Standard Time")
         self.assertFalse(controller.cutoff_triggered)
         self.assertEqual(set(self.report_statuses().values()), {"pass"})
@@ -702,20 +746,20 @@ class HappyPathWalkthrough(WalkthroughBase):
         self.assertFalse(controller.busy)
         self.assertTrue(world.claude_running)
         world.confirm_answer = True
-        self.click(window.apply_button)
-        self.wait_idle()
+        self.switch_china()
         self.tick()
         self.assertEqual(world.errors, [])
         self.assertFalse(world.claude_running)
         self.assertTrue(world.firewall_blocked)
         self.assert_china()
         self.assertEqual(controller.current_mode, "china")
-        self.assertIn("已切回中国模式", self.status())
+        self.assertEqual(window.tip.text(), "已切到北京")
+        self.assertFalse(self.has_notice(), self.status())
         with self.assertRaises(RuntimeError):
             protected_session.active_port()
         # The measured region is remembered for the card and the next switch.
-        self.assertEqual(window.usa_card.title_label.text(), "日本 · 东京")
-        self.assertEqual(window.apply_button.text(), "切换日本模式")
+        self.assertEqual(window.usa_card.title_label.text(), "日本 东京")
+        self.assertEqual(window.risk_card.summary(), "还没有检测")
 
         # S7 safe launch straight from China mode switches automatically.
         world.log.clear()
@@ -731,13 +775,17 @@ class HappyPathWalkthrough(WalkthroughBase):
         self.tick()
         self.assertFalse(world.claude_running)
         self.assertTrue(world.firewall_blocked)
-        self.assertIn("关闭任务已完成", self.status())
+        self.assertIn("Claude 没有运行", self.status())
+        self.assertFalse(self.has_notice(), self.status())
+        self.assertEqual(window.tip.text(), "Claude 已关闭")
+        self.assertEqual(window.process_card.row.text(), "无")
         self.save_settings(US_NODE)
-        self.assertIn("美国 · 纽约（en-US）", self.status())
-        self.assertEqual(window.usa_card.title_label.text(), "美国 · 纽约")
+        self.assertEqual(window.tip.text(), "节点已更换，请重新切换")
+        self.assertIn("美国 · 纽约（en-US）", window.usa_card.toolTip())
+        self.assertEqual(window.usa_card.title_label.text(), "美国 纽约")
         self.assertEqual(window.target_region().timezone_id,
                          "Eastern Standard Time")
-        self.assertEqual(window.apply_button.text(), "切换美国模式")
+        self.assertEqual(window.usa_card.action_label.text(), "重新切换")
         self.switch_overseas()
         self.assertEqual(world.errors, [])
         self.assert_overseas(US_NODE, "Eastern Standard Time", "en-US,en")
@@ -752,16 +800,16 @@ class FailureWalkthrough(WalkthroughBase):
     def test_restricted_node_name_is_flagged_on_save(self):
         self.start_app()
         self.save_settings(HK_NODE)
-        self.assertIn("该节点不能用于 Claude", self.status())
+        self.assertIn("这个节点不能用于 Claude", self.status())
         self.assertIn("香港", self.status())
 
     def test_mislabeled_node_with_hong_kong_exit_is_refused(self):
         world = self.world
         window, controller = self.start_app()
         self.save_settings(MISLABELED)
-        self.assertEqual(window.usa_card.title_label.text(), "美国 · 洛杉矶")
+        self.assertEqual(window.usa_card.title_label.text(), "美国 洛杉矶")
         self.switch_overseas()
-        self.assertIn("切换未完成", self.status())
+        self.assertIn("切换没有完成", self.status())
         self.assertIn("香港", self.status())
         # Clash and the region are exactly as before the attempt.
         self.assert_china()
@@ -775,7 +823,7 @@ class FailureWalkthrough(WalkthroughBase):
         world.geo_down = True
         window, controller = self.start_app()
         self.save_settings(PLAIN_NODE)
-        self.assertEqual(window.usa_card.title_label.text(), "美国 · 洛杉矶")
+        self.assertEqual(window.usa_card.title_label.text(), "美国 洛杉矶")
         self.switch_overseas()
         applied = self.machine.read_settings()["appliedRegion"]
         self.assertEqual(applied["country_code"], "FR")
@@ -785,7 +833,7 @@ class FailureWalkthrough(WalkthroughBase):
         self.assertIn("unknown", self.report_statuses().values())
         self.safe_launch()
         self.assertFalse(world.claude_running)
-        self.assertIn("已拦截 Claude Desktop 启动", self.status())
+        self.assertIn("已拦截 Claude 启动", self.status())
 
     def test_trace_down_falls_back_to_node_name(self):
         world = self.world
@@ -804,26 +852,26 @@ class FailureWalkthrough(WalkthroughBase):
         self.save_settings(JP_NODE)
         world.fail["set_timezone"] = RuntimeError("拒绝访问")
         self.switch_overseas()
-        self.assertIn("切换未完成", self.status())
+        self.assertIn("切换没有完成", self.status())
         self.assertIn("拒绝访问", self.status())
         self.assert_china()
         self.assertEqual(world.global_now, "🇭🇰 香港 自动选择")
         self.assertTrue(world.edge_running)
         self.assertIsNone(self.machine.read_settings().get("appliedRegion"))
         self.assertEqual(controller.current_mode, "china")
-        self.assertTrue(window.apply_button.isEnabled())
+        self.assertTrue(window.usa_card.isEnabled())
+        self.assertEqual(window.usa_card.action_label.text(), "切换")
 
     def test_edge_policy_failure_restores_timezone_and_previous_region(self):
         world = self.world
         window, controller = self.start_app()
         self.save_settings(JP_NODE)
         self.switch_overseas()
-        self.click(window.apply_button)       # back to China
-        self.wait_idle()
+        self.switch_china()
         self.save_settings(US_NODE)
         world.fail["write_policy"] = RuntimeError("策略写入失败")
         self.switch_overseas()
-        self.assertIn("切换未完成", self.status())
+        self.assertIn("切换没有完成", self.status())
         self.assert_china()
         applied = self.machine.read_settings()["appliedRegion"]
         self.assertEqual(applied["country_code"], "JP")
@@ -864,7 +912,8 @@ class FailureWalkthrough(WalkthroughBase):
         self.wait_for(lambda: controller.cutoff_triggered, 5, "cutoff")
         self.tick()
         self.assertFalse(world.claude_running)
-        self.assertEqual(controller._drift_label, "→ 节点变更")
+        self.assertIn("已切断 Claude 的网络", self.status())
+        self.assertEqual(self.reason(), "Clash 节点换成了 " + US_NODE)
 
     def test_exit_ip_change_while_running_cuts_off(self):
         world = self.world
@@ -878,7 +927,9 @@ class FailureWalkthrough(WalkthroughBase):
             EXITS["🇯🇵 日本 东京 01 | IPLC"].ip = "106.72.33.10"
         self.tick()
         self.assertFalse(world.claude_running)
-        self.assertEqual(controller._drift_label, "→ IP 异常")
+        self.assertIn("已切断 Claude 的网络", self.status())
+        self.assertEqual(self.reason(), "出口 IP 变成了 106.72.33.99")
+        self.assertEqual(window.exit_row.text(), "自动识别")
 
     def test_manual_ip_mismatch_blocks_launch(self):
         world = self.world
@@ -886,8 +937,10 @@ class FailureWalkthrough(WalkthroughBase):
         self.save_settings(JP_NODE, mode="manual", ip="106.72.33.77")
         self.safe_launch()
         self.assertFalse(world.claude_running)
-        self.assertIn("已拦截 Claude Desktop 启动", self.status())
-        self.assertIn("期望 106.72.33.77", self.status())
+        self.assertIn("已拦截 Claude 启动", self.status())
+        self.assertIn("检测没有通过", self.reason())
+        details = [entry["detail"] for entry in self.window.risk_card._items]
+        self.assertTrue(any("期望 106.72.33.77" in text for text in details))
 
     def test_manual_ip_match_launches(self):
         world = self.world
@@ -903,17 +956,20 @@ class FailureWalkthrough(WalkthroughBase):
         self.save_settings(JP_NODE)
         self.switch_overseas()
         world.clash_down = True
-        self.click(window.apply_button)          # back to China without Clash
-        self.wait_idle()
+        self.switch_china()                      # works without Clash
         self.assertEqual(world.errors, [])
         self.assertEqual(world.tz, "China Standard Time")
-        self.assertIn("已切回中国模式", self.status())
+        # Claude Guard could not close the proxy itself, so it says so.
+        self.assertEqual(window.tip.text(), "已切到北京")
+        self.assertIn("没有连上 Clash", self.reason())
+        self.assertEqual(window.claude_card.state_title.text(),
+                         "Claude 没有运行")
         self.switch_overseas()
         self.assertIn("未检测到正在运行的 Clash Verge", self.status())
         self.assertEqual(world.tz, "China Standard Time")
         self.safe_launch()
         self.assertFalse(world.claude_running)
-        self.assertIn("已拦截 Claude Desktop 启动", self.status())
+        self.assertIn("已拦截 Claude 启动", self.status())
 
     def test_edge_refusing_to_close_changes_nothing(self):
         world = self.world
@@ -941,7 +997,7 @@ class HousekeepingWalkthrough(WalkthroughBase):
         window, controller = self.start_app()
         window.toggle_settings()
         self.wait_for(lambda: controller._nodes_task is None)
-        window.settings_card._select_mode(1)
+        window.settings_card.set_mode("manual")
         self.click(window.settings_card.detect_ip_btn)
         self.wait_for(lambda: controller._detect_ip_task is None)
         self.app.processEvents()
@@ -953,8 +1009,7 @@ class HousekeepingWalkthrough(WalkthroughBase):
         window.toggle_settings()
         self.wait_for(lambda: controller._nodes_task is None)
         card = window.settings_card
-        names = [card.node_combo.itemText(i)
-                 for i in range(card.node_combo.count())]
+        names = card.node_list.nodes()
         self.assertIn(JP_NODE, names)
         self.assertNotIn("DIRECT", names)
         self.assertNotIn("自动选择", names)
@@ -1007,7 +1062,7 @@ class HousekeepingWalkthrough(WalkthroughBase):
         self.assertFalse(world.claude_running)
         self.assertTrue(world.firewall_blocked)
         self.assert_china()
-        self.assertIn("已切回中国模式", self.status())
+        self.assertEqual(window.tip.text(), "已切到北京")
 
     def test_auto_switch_china_when_claude_exits_externally(self):
         world = self.world
@@ -1018,7 +1073,7 @@ class HousekeepingWalkthrough(WalkthroughBase):
         self.assertTrue(world.claude_running)
         # Toggling only the auto-switch checkbox while Claude is running is allowed.
         self.save_settings(JP_NODE, auto_switch_china=True)
-        self.assertIn("自动切回中国模式", self.status())
+        self.assertEqual(window.tip.text(), "设置已保存")
         # User closes Claude Desktop outside Claude Guard.
         world.claude_procs.clear()
         self.tick()
@@ -1026,16 +1081,17 @@ class HousekeepingWalkthrough(WalkthroughBase):
         self.tick()
         self.assertTrue(world.firewall_blocked)
         self.assert_china()
-        self.assertIn("已切回中国模式", self.status())
+        self.assertEqual(window.tip.text(), "已切到北京")
 
     def test_busy_blocks_window_close(self):
         window, controller = self.start_app()
         self.save_settings(JP_NODE)
         window.show()
-        self.click(window.apply_button)
+        self.click(window.usa_card)
         self.assertTrue(controller.busy)
         window.exit_allowed = True
         window.close()
+        self.assertIn("请等这一步完成", self.status())
         self.app.processEvents()
         self.assertTrue(window.isVisible())
         self.wait_idle()
@@ -1053,6 +1109,141 @@ class HousekeepingWalkthrough(WalkthroughBase):
         self.safe_launch()
         self.assertEqual(world.tz, "Tokyo Standard Time")
         self.assertTrue(world.claude_running, self.status())
+
+    def test_unreadable_setup_offers_a_retry_and_locks_nothing(self):
+        window, controller = self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        self.safe_launch()
+        with mock.patch.object(FakeRegionSystem, "read_browser",
+                               side_effect=RuntimeError("无法识别 Edge 配置。")):
+            controller.read_state()
+            self.assertIn("没能读取当前的时区和语言", self.status())
+            self.assertEqual(window.reason_row.dismiss_button.text(), "重试")
+            self.assertFalse(window.usa_card.is_active())
+            for button in (window.kill_button, window.settings_button,
+                           window.china_card, window.usa_card):
+                self.assertTrue(button.isEnabled())
+            self.click(window.reason_row.dismiss_button)
+            self.assertIn("没能读取当前的时区和语言", self.status())
+        self.click(window.reason_row.dismiss_button)
+        self.assertFalse(self.has_notice(), self.status())
+        self.assertTrue(window.usa_card.is_active())
+        controller.show_startup_error(RuntimeError("没有权限"))
+        self.assertEqual(window.reason_row.dismiss_button.text(), "知道了")
+
+    def test_failed_start_names_its_own_cause_not_an_open_udp_check(self):
+        self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        with mock.patch.object(risk_check, "probe_stun", lambda: []), \
+                mock.patch.object(
+                    win32util, "start_process_with_explorer_token",
+                    side_effect=OSError(5, "无法以普通权限启动目标程序（拒绝访问。）")):
+            self.safe_launch()
+        self.assertEqual(
+            self.report_statuses()[risk_check.ITEM_NAMES[7]], "unknown")
+        self.assertIn("已拦截 Claude 启动", self.status())
+        self.assertEqual(self.reason(), "无法以普通权限启动目标程序（拒绝访问）")
+
+    def test_claude_that_never_opens_is_reported(self):
+        window, controller = self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        with mock.patch.object(claude_desktop, "launch_claude_desktop"):
+            self.safe_launch()
+        self.assertEqual(window.tip.text(), "等待 Claude 打开")
+        self.assertTrue(controller._launch_wait.isActive())
+        controller._launch_wait.timeout.emit()
+        self.assertEqual(window.tip.text(), "")
+        self.assertEqual(self.reason(), "Claude 还没有打开，可以再启动一次")
+        self.assertIn("Claude 没有运行", self.status())
+        # It may still turn up late, or be started again.
+        self.safe_launch()
+        self.assertTrue(self.world.claude_running)
+        self.assertFalse(self.has_notice(), self.status())
+        self.assertEqual(window.tip.text(), "Claude 已启动")
+
+    def test_settings_that_cannot_be_written_stay_open(self):
+        window, _controller = self.start_app()
+        with mock.patch.object(risk_check, "_write_settings",
+                               side_effect=PermissionError("locked")):
+            self.save_settings(JP_NODE)
+        self.assertIn("没能保存", self.status())
+        self.assertFalse(window.settings_card.isHidden())
+        self.assertTrue(window.settings_card.is_dirty())
+        self.assertEqual(self.machine.read_settings()["targetNode"], "")
+
+    def test_route_that_needs_a_moment_after_the_switch_still_passes(self):
+        self.start_app()
+        self.save_settings(JP_NODE)
+        world, answer = self.world, self.world.exit_for_claude
+        failures = [2]
+
+        def slow_route():
+            if failures[0]:
+                failures[0] -= 1
+                raise OSError("route not ready")
+            return answer()
+
+        with mock.patch.object(risk_check, "EXIT_READY_SECONDS", 5.0), \
+                mock.patch.object(world, "exit_for_claude", slow_route):
+            self.switch_overseas()
+        self.assertEqual(world.errors, [])
+        applied = self.machine.read_settings()["appliedRegion"]
+        self.assertEqual(applied["source"], "exit_ip")
+        self.assertEqual(set(self.report_statuses().values()), {"pass"})
+
+    def test_cutoff_stays_the_headline_when_the_setup_is_unreadable_too(self):
+        window, controller = self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        self.safe_launch()
+        with mock.patch.object(FakeRegionSystem, "read_browser",
+                               side_effect=RuntimeError("无法识别 Edge 配置。")):
+            self.wait_for(lambda: controller.cutoff_triggered, 8, "cutoff")
+            controller.read_state()
+            self.assertEqual(window.claude_card.state_title.text(),
+                             "已切断 Claude 的网络")
+            self.assertEqual(self.reason().splitlines(),
+                             ["读不到系统时区或网页语言", "无法识别 Edge 配置"])
+            self.assertEqual(window.reason_row.dismiss_button.text(), "重试")
+        self.click(window.reason_row.dismiss_button)
+        self.assertIn("已切断 Claude 的网络", self.status())
+        self.assertFalse(self.has_notice())
+
+    def test_claude_restarting_into_an_update_is_cut_off(self):
+        window, controller = self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        self.safe_launch()
+        self.tick()
+        self.assertFalse(controller.cutoff_triggered)
+        self.world.claude_procs.clear()
+        self.world.spawn_claude([])
+        with mock.patch.object(win32util, "process_image_path",
+                               lambda pid: r"C:\Program Files\Claude2\claude.exe"):
+            self.tick()
+        self.assertTrue(controller.cutoff_triggered)
+        self.assertFalse(self.world.claude_running)
+        self.assertEqual(
+            self.reason(), "Claude 更新后自己重新打开了，没有经过安全启动")
+
+    def test_update_check_leaves_a_running_launch_alone(self):
+        window, controller = self.start_app()
+        self.save_settings(JP_NODE)
+        self.switch_overseas()
+        self.safe_launch()
+        self.world.claude_procs.clear()
+        self.world.spawn_claude([])
+        with mock.patch.object(win32util, "process_image_path",
+                               lambda pid: r"C:\Program Files\Claude2\claude.exe"):
+            controller.busy = True
+            self.tick()
+            self.assertFalse(controller.cutoff_triggered)
+            controller.busy = False
+            self.tick()
+        self.assertTrue(controller.cutoff_triggered)
 
 
 if __name__ == "__main__":

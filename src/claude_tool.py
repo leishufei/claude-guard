@@ -99,6 +99,7 @@ QLabel#FormError {{ color: {PALETTE["danger"]}; }}
 QLabel#CardTitle {{ font-size: 16px; font-weight: 600; color: #ffffff; }}
 QLabel#CardAction {{ color: #ffffff; }}
 QLabel#Clock {{ font-size: 54px; font-weight: 500; color: #ffffff; }}
+QLabel#ClockDate {{ font-size: 15px; font-weight: 500; color: #ffffff; }}
 QLabel#Reason {{ font-weight: 600; }}
 QLabel#Reason[error="true"] {{ color: {PALETTE["danger"]}; }}
 QLabel#RowName {{ color: {PALETTE["text_muted"]}; }}
@@ -461,6 +462,12 @@ def _button(text, name, height=32):
     return button
 
 
+def _date_text(moment):
+    """``12月24日 周四``, spelled out here because strftime needs a locale."""
+    return "{}月{}日 周{}".format(
+        moment.month, moment.day, "一二三四五六日"[moment.weekday()])
+
+
 def _rule(parent=None):
     rule = QFrame(parent)
     rule.setObjectName("Rule")
@@ -553,7 +560,12 @@ class ProfileCard(QWidget):
             font = self.clock.font()
             font.setFeature(QFont.Tag("tnum"), 1)
             self.clock.setFont(font)
+        # Less than the font asks for, so the date stays clear of the hills.
+        self.clock.setFixedHeight(58)
         layout.addWidget(self.clock)
+        self.date_label = QLabel()
+        self.date_label.setObjectName("ClockDate")
+        layout.addWidget(self.date_label)
         layout.addStretch(1)
         self._sync_tooltip()
         self._sync_action()
@@ -612,9 +624,10 @@ class ProfileCard(QWidget):
         self._sync_tooltip()
         self._sync_action()
 
-    def set_time(self, clock_text, offset_text, daylight):
-        """Show ``HH:MM`` and move the sky to that time of day."""
+    def set_time(self, clock_text, date_text, offset_text, daylight):
+        """Show ``HH:MM`` with its date and move the sky to that time."""
         self.clock.setText(clock_text)
+        self.date_label.setText(date_text)
         hours, separator, minutes = clock_text.partition(":")
         value = int(hours) * 60 + int(minutes) if separator else None
         if value != self._minutes:
@@ -1861,9 +1874,9 @@ class MainWindow(QMainWindow):
         self.fit_height()
         self._schedule_fit_height()
 
-    def set_clock(self, prefix, value, offset, daylight):
+    def set_clock(self, prefix, value, date, offset, daylight):
         card = self.china_card if prefix == "china" else self.usa_card
-        card.set_time(value, offset, daylight)
+        card.set_time(value, date, offset, daylight)
 
     def fit_height(self):
         _invalidate_layout_tree(self.root)
@@ -3058,9 +3071,10 @@ class Controller(QObject):
             text = "UTC{}{:02d}:{:02d}".format(sign, value // 60, value % 60)
             daylight = bool(local.dst() and local.dst().total_seconds())
             self.window.set_clock(
-                prefix, local.strftime("%H:%M"), text, daylight)
+                prefix, local.strftime("%H:%M"), _date_text(local), text,
+                daylight)
         except Exception:
-            self.window.set_clock(prefix, "—", "—", False)
+            self.window.set_clock(prefix, "—", "", "—", False)
 
     @property
     def is_busy(self):

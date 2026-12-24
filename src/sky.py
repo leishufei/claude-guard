@@ -9,7 +9,7 @@ from PySide6.QtGui import QColor, QLinearGradient, QPainterPath
 # Colours are (top, middle, horizon, hills) plus how visible the stars are.
 _NIGHT = ("#0c1533", "#1d2f5e", "#2f4678", "#0b1430", 1.0)
 _DAWN = ("#34508f", "#a06f92", "#d98a72", "#4a3a5f", 0.0)
-_DAY = ("#1c66bd", "#4b98dc", "#73b2e6", "#1f5f8f", 0.0)
+_DAY = ("#1a5fb2", "#3b80c4", "#6cacdf", "#1c5885", 0.0)
 _DUSK = ("#262a61", "#6f3f78", "#c8674d", "#2b1f49", 0.0)
 _KEYFRAMES = (
     (0.0, _NIGHT), (4.8, _NIGHT), (6.2, _DAWN), (8.0, _DAY), (16.5, _DAY),
@@ -66,7 +66,7 @@ def _hills(rect, rounded):
         path.cubicTo(at(50, 26), at(92, 24), at(140, 34))
         path.cubicTo(at(188, 44), at(240, 44), at(320, 24))
     else:
-        for x, y in ((0, 34), (38, 18), (74, 33), (118, 8), (160, 30),
+        for x, y in ((0, 34), (38, 18), (74, 33), (118, 17), (160, 30),
                      (206, 16), (252, 36), (320, 20)):
             path.lineTo(at(x, y))
     path.lineTo(at(320, HILL_HEIGHT))

@@ -2,8 +2,10 @@
 
 import sys
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
-from unittest.mock import patch
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
@@ -41,11 +43,12 @@ class SkyTests(unittest.TestCase):
         for step in range(48):
             top, middle = sky.colors_at(step / 2)[:2]
             # The place name sits in the top fifth, the large clock above
-            # the middle of the card.
+            # the middle of the card and the date right below the middle.
             name = sky._mix(top, middle, 0.35)
             clock = sky._mix(top, middle, 0.8)
-            self.assertGreaterEqual(1.05 / (luminance(name) + 0.05), 4.0, step / 2)
-            self.assertGreaterEqual(1.05 / (luminance(clock) + 0.05), 3.0, step / 2)
+            for color, least in ((name, 4.0), (clock, 3.0), (middle, 3.9)):
+                self.assertGreaterEqual(
+                    1.05 / (luminance(color) + 0.05), least, step / 2)
 
     def test_sun_by_day_moon_by_night_and_stars_only_in_the_dark(self):
         for hour, body in ((0, "moon"), (5, "moon"), (6, "sun"), (12, "sun"),
@@ -78,24 +81,45 @@ class ProfileCardTests(unittest.TestCase):
 
     def test_card_sky_follows_the_local_time(self):
         self.card.set_active(True)
-        self.card.set_time("12:30", "UTC+09:00", False)
+        self.card.set_time("12:30", "12月24日 周四", "UTC+09:00", False)
         self.assertEqual(self.card.clock.text(), "12:30")
         day = self._sky_pixel()
-        self.card.set_time("23:30", "UTC+09:00", False)
+        self.card.set_time("23:30", "12月24日 周四", "UTC+09:00", False)
         night = self._sky_pixel()
         self.assertGreater(day.lightness(), night.lightness() + 40)
         # An unknown time must still draw something.
-        self.card.set_time("—", "—", False)
+        self.card.set_time("—", "", "—", False)
         self._sky_pixel()
 
+    def test_each_card_shows_the_date_of_its_own_place(self):
+        window = MagicMock()
+        controller = SimpleNamespace(window=window)
+        now = datetime(2026, 12, 31, 20, 5, tzinfo=timezone.utc)
+        for prefix, name in (("china", "Asia/Shanghai"),
+                             ("usa", "America/Los_Angeles")):
+            claude_tool.Controller._update_clock(controller, prefix, name, now)
+        self.assertEqual(
+            [call.args[:3] for call in window.set_clock.call_args_list],
+            [("china", "04:05", "1月1日 周五"),
+             ("usa", "12:05", "12月31日 周四")])
+        self.card.set_time("04:05", "1月1日 周五", "UTC+08:00", False)
+        self.assertEqual(self.card.date_label.text(), "1月1日 周五")
+
+    def test_unknown_time_shows_no_date(self):
+        window = MagicMock()
+        claude_tool.Controller._update_clock(
+            SimpleNamespace(window=window), "usa", "Not/AZone",
+            datetime.now(timezone.utc))
+        window.set_clock.assert_called_once_with("usa", "—", "", "—", False)
+
     def test_scene_is_only_redrawn_when_the_minute_changes(self):
-        self.card.set_time("12:30", "", False)
+        self.card.set_time("12:30", "12月24日 周四", "", False)
         with patch("claude_tool.sky.paint_sky", wraps=sky.paint_sky) as paint:
             for _ in range(3):
-                self.card.set_time("12:30", "", False)
+                self.card.set_time("12:30", "12月24日 周四", "", False)
                 self.card.grab()
             self.assertEqual(paint.call_count, 1)
-            self.card.set_time("12:31", "", False)
+            self.card.set_time("12:31", "12月24日 周四", "", False)
             self.card.grab()
             self.assertEqual(paint.call_count, 2)
 
